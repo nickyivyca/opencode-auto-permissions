@@ -22767,7 +22767,8 @@ function parseConfig(options2) {
     diagnosticsPath: parseDiagnosticsPath(options2.debug),
     usagePath: parseUsagePath(options2.usage),
     instructions: parseInstructions(options2.instructions),
-    instructionsMaxChars: boundedInteger(options2.instructionsMaxChars, DEFAULT_INSTRUCTIONS_MAX_CHARS, 1000, 500000, "instructionsMaxChars")
+    instructionsMaxChars: boundedInteger(options2.instructionsMaxChars, DEFAULT_INSTRUCTIONS_MAX_CHARS, 1000, 500000, "instructionsMaxChars"),
+    maxOutputTokens: options2.maxOutputTokens === undefined ? undefined : boundedInteger(options2.maxOutputTokens, 0, 64, 1e6, "maxOutputTokens")
   };
 }
 function parseModel(value3, variant) {
@@ -24306,6 +24307,12 @@ var legacyPlugin = async (input, options2 = {}) => {
       const expiry = setTimeout(() => reviewerSessions.delete(input2.sessionID), 60000);
       expiry.unref();
       reviewerSessions.set(input2.sessionID, expiry);
+    },
+    async "chat.params"(input2, output) {
+      if (input2.agent !== REVIEWER_AGENT_ID || config.maxOutputTokens === undefined)
+        return;
+      const current = output.maxOutputTokens;
+      output.maxOutputTokens = current === undefined ? config.maxOutputTokens : Math.min(current, config.maxOutputTokens);
     },
     async "experimental.chat.system.transform"(input2, output) {
       if (!input2.sessionID || !reviewerSessions.has(input2.sessionID))

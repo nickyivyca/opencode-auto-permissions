@@ -49,6 +49,12 @@ export interface LegacySystemTransformInput {
   [key: string]: unknown
 }
 
+export interface LegacyChatParamsInput {
+  sessionID?: string
+  agent?: string
+  [key: string]: unknown
+}
+
 export interface LegacyEventInput {
   event: unknown
   [key: string]: unknown
@@ -60,6 +66,11 @@ export interface LegacyPluginHooks {
   "experimental.chat.system.transform"?(
     input: LegacySystemTransformInput,
     output: { system: string[] },
+    ...args: unknown[]
+  ): Promise<void> | void
+  "chat.params"?(
+    input: LegacyChatParamsInput,
+    output: { maxOutputTokens?: number; [key: string]: unknown },
     ...args: unknown[]
   ): Promise<void> | void
   event?(input: LegacyEventInput, ...args: unknown[]): Promise<void> | void
@@ -120,6 +131,14 @@ const legacyPlugin: LegacyPlugin = async (input, options = {}) => {
       const expiry = setTimeout(() => reviewerSessions.delete(input.sessionID), 60_000)
       expiry.unref()
       reviewerSessions.set(input.sessionID, expiry)
+    },
+    async "chat.params"(input: LegacyChatParamsInput, output: { maxOutputTokens?: number }) {
+      // Only the reviewer agent's requests, so the primary model and the
+      // fallback (the requesting session's model) are both held to the cap,
+      // and no other agent's limit changes.
+      if (input.agent !== REVIEWER_AGENT_ID || config.maxOutputTokens === undefined) return
+      const current = output.maxOutputTokens
+      output.maxOutputTokens = current === undefined ? config.maxOutputTokens : Math.min(current, config.maxOutputTokens)
     },
     async "experimental.chat.system.transform"(
       input: LegacySystemTransformInput,

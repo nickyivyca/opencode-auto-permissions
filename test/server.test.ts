@@ -72,6 +72,27 @@ describe("server plugin", () => {
     })
   })
 
+  test("caps output tokens only for the reviewer agent's requests", async () => {
+    const hooks = await server.server(pluginInput(), { model: "a/b", maxOutputTokens: 2048 })
+    const reviewer = { maxOutputTokens: 32_000 }
+    await hooks["chat.params"]?.({ sessionID: "ses_review", agent: "auto-permissions-reviewer" }, reviewer)
+    expect(reviewer.maxOutputTokens).toBe(2048)
+    const small = { maxOutputTokens: 512 }
+    await hooks["chat.params"]?.({ sessionID: "ses_review", agent: "auto-permissions-reviewer" }, small)
+    expect(small.maxOutputTokens).toBe(512)
+    const unset: { maxOutputTokens?: number } = {}
+    await hooks["chat.params"]?.({ sessionID: "ses_review", agent: "auto-permissions-reviewer" }, unset)
+    expect(unset.maxOutputTokens).toBe(2048)
+    const regular = { maxOutputTokens: 32_000 }
+    await hooks["chat.params"]?.({ sessionID: "ses_main", agent: "build" }, regular)
+    expect(regular.maxOutputTokens).toBe(32_000)
+
+    const uncapped = await server.server(pluginInput(), { model: "a/b" })
+    const untouched = { maxOutputTokens: 32_000 }
+    await uncapped["chat.params"]?.({ sessionID: "ses_review", agent: "auto-permissions-reviewer" }, untouched)
+    expect(untouched.maxOutputTokens).toBe(32_000)
+  })
+
   test("strips ambient context only for the hidden reviewer request", async () => {
     const hooks = await server.server(pluginInput(), { model: "cloudflare-workers-ai/@cf/deepseek-ai/deepseek-v4-flash-0731" })
     const reviewerSystem = ["large global prompt", "skills", "mcp"]

@@ -430,7 +430,8 @@ function parseConfig(options) {
     diagnosticsPath: parseDiagnosticsPath(options.debug),
     usagePath: parseUsagePath(options.usage),
     instructions: parseInstructions(options.instructions),
-    instructionsMaxChars: boundedInteger(options.instructionsMaxChars, DEFAULT_INSTRUCTIONS_MAX_CHARS, 1000, 500000, "instructionsMaxChars")
+    instructionsMaxChars: boundedInteger(options.instructionsMaxChars, DEFAULT_INSTRUCTIONS_MAX_CHARS, 1000, 500000, "instructionsMaxChars"),
+    maxOutputTokens: options.maxOutputTokens === undefined ? undefined : boundedInteger(options.maxOutputTokens, 0, 64, 1e6, "maxOutputTokens")
   };
 }
 function parseModel(value, variant) {
