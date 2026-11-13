@@ -311,11 +311,14 @@ function stableClient(base: string) {
     const url = new URL(path, base)
     for (const [key, value] of Object.entries(query ?? {})) url.searchParams.set(key, value)
     const response = await fetch(url, {
+      // Bun's fetch gives up after ~5 minutes by default; a review queued behind other work on a
+      // one-slot local server can wait longer, and only --timeout-ms should decide.
+      timeout: false,
       method,
       headers: { "content-type": "application/json" },
       ...(body === undefined ? {} : { body: JSON.stringify(body) }),
       ...(signal ? { signal } : {}),
-    })
+    } as RequestInit & { timeout: false })
     const text = await response.text()
     const data = text ? JSON.parse(text) : undefined
     return response.ok ? { data } : { error: data ?? { status: response.status } }
