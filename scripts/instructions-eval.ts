@@ -6,6 +6,7 @@
  * Usage: bun run scripts/instructions-eval.ts --server http://127.0.0.1:4098
  *   [--model deepseek/deepseek-flash] [--trials 5] [--concurrency 4]
  *   [--only <case-prefix>] [--real <AGENTS.md> ...] [--out results.jsonl]
+ *   [--timeout-ms 60000]  (per review; raise it for a slow local model)
  *
  * --ask expects a server whose plugin has the ask option on, and grades the
  * cases that should then go to the human against ASK instead.
@@ -355,7 +356,7 @@ async function runOne(item: Case, trial: number) {
       prompt: buildReviewPrompt(reviewInput(item)),
       model,
       parentSessionID: "ses_eval",
-      signal: AbortSignal.timeout(60_000),
+      signal: AbortSignal.timeout(Number(option("timeout-ms") ?? 60_000)),
       onTokens: (reported) => { tokens = reported },
       ...(ask ? { ask } : {}),
     })

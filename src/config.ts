@@ -24,6 +24,8 @@ export interface Config {
   // true discovers files the way OpenCode does; a list names them explicitly.
   instructions: boolean | string[]
   instructionsMaxChars: number
+  // Output-token cap for the reviewer's own requests (both model attempts); unset leaves the model's limit.
+  maxOutputTokens: number | undefined
 }
 
 export function parseConfig(options: Readonly<Record<string, unknown>>): Config {
@@ -57,6 +59,10 @@ export function parseConfig(options: Readonly<Record<string, unknown>>): Config 
       500_000,
       "instructionsMaxChars",
     ),
+    maxOutputTokens:
+      options.maxOutputTokens === undefined
+        ? undefined
+        : boundedInteger(options.maxOutputTokens, 0, 64, 1_000_000, "maxOutputTokens"),
   }
 }
 

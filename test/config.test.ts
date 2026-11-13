@@ -17,7 +17,16 @@ describe("parseConfig", () => {
       usagePath: undefined,
       instructions: false,
       instructionsMaxChars: 64_000,
+      maxOutputTokens: undefined,
     })
+  })
+
+  test("parses the reviewer output-token cap", () => {
+    expect(parseConfig({ model: "a/b", maxOutputTokens: 2048 }).maxOutputTokens).toBe(2048)
+    expect(parseConfig({ model: "a/b", maxOutputTokens: 64 }).maxOutputTokens).toBe(64)
+    for (const maxOutputTokens of [63, 1_000_001, 1.5, "2048", null, false]) {
+      expect(() => parseConfig({ model: "a/b", maxOutputTokens })).toThrow(/maxOutputTokens/)
+    }
   })
 
   test("parses the ask option", () => {

@@ -159,6 +159,7 @@ The plugin tuple accepts these options:
 | `debug` | `false` | Write the latest 100 privacy-minimized outcomes to a JSONL file. Use `true` for the default path or provide a file path. |
 | `usage` | `false` | Append each model attempt's token counts and cost to an uncapped JSONL ledger. Use `true` for the default path or provide a file path. See [Usage Ledger](#usage-ledger). |
 | `instructions` | `false` | Give the reviewer the project's instruction files. `true` finds the same files OpenCode loads for the session; a list names files explicitly, relative to the session directory or starting with `~/`. See [Project Instructions](#project-instructions). |
+| `maxOutputTokens` | unset | Output-token cap for the reviewer's own requests, from 64 to 1,000,000, set through OpenCode's `chat.params` hook for the reviewer agent only. It covers both model attempts (the fallback runs as the reviewer agent too) and never changes other agents. Use it with a slow local model, where one runaway review would otherwise hold the server for the model's whole output limit. A cut-off reply is an invalid decision, so it fails closed. |
 | `instructionsMaxChars` | `64000` | Cap on the combined instruction text, from 1,000 to 500,000 characters. Over the cap, the middle is cut and the start and end are kept. |
 
 Start with `shadow: true` if you want to observe behavior before enabling automatic replies. Because options are an advanced manual configuration, edit both generated entries so the server and TUI receive identical settings.
