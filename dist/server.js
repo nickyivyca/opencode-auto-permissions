@@ -24294,7 +24294,7 @@ var legacyPlugin = async (input, options2 = {}) => {
         description: "Hidden, no-tool permission reviewer used by OpenCode Auto Permissions.",
         mode: "subagent",
         hidden: true,
-        steps: 1,
+        steps: 2,
         tools: { "*": false },
         permission: { "*": "deny" }
       };

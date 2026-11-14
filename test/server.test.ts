@@ -66,7 +66,7 @@ describe("server plugin", () => {
       model: "cloudflare-workers-ai/@cf/deepseek-ai/deepseek-v4-flash-0731",
       mode: "subagent",
       hidden: true,
-      steps: 1,
+      steps: 2,
       tools: { "*": false },
       permission: { "*": "deny" },
     })

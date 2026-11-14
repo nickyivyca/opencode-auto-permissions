@@ -117,7 +117,14 @@ const legacyPlugin: LegacyPlugin = async (input, options = {}) => {
         description: "Hidden, no-tool permission reviewer used by OpenCode Auto Permissions.",
         mode: "subagent",
         hidden: true,
-        steps: 1,
+        // Two, not one: OpenCode 1.x treats step >= steps as the last step and then appends an
+        // assistant message "MAXIMUM STEPS REACHED ... Respond with text only ... Any attempt to use
+        // tools is a critical violation", while the same request requires the StructuredOutput tool
+        // (tool_choice "required"). With steps 1 every review got that contradiction. DeepSeek's API
+        // enforces tool_choice, but Qwen3.8 on llama-server wrote text first in about a third of
+        // reviews and once until its output cap. With 2, the first step is a normal one; every tool
+        // but StructuredOutput is denied, and a text-only reply still ends the loop.
+        steps: 2,
         tools: { "*": false },
         permission: { "*": "deny" },
       }
