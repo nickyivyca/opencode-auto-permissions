@@ -128,6 +128,23 @@ Everything else is unchanged. When a compliant action delivers what the human as
 
 Turn it on only where someone answers prompts. A headless run such as `opencode run` rejects any open permission request itself, so there an `ask` verdict amounts to a denial without a reason for the agent.
 
+### Modes
+
+`mode` decides what the plugin may do with a verdict:
+
+| Verdict | `escalate-only` (default) | `may-allow` |
+| --- | --- | --- |
+| allow | no change: an ask stays an ask | an ask becomes allow |
+| ask (with the `ask` option) | an allow becomes ask | an allow becomes ask |
+| deny | deny, with the reason for the agent | deny, with the reason for the agent |
+| review failed or timed out | ask the human | ask the human |
+
+On OpenCode 1.x and on the 2.x event fallback, `escalate-only` means the plugin replies only to reject; approvals are left to the human.
+
+### OpenCode 2.x: the evaluate hook
+
+On OpenCode 2.x the plugin reviews inside `ctx.permission.hook("evaluate")`, before anyone is asked. The verdict changes the request's effect, so the result is the same in every client: TUI, web UI from `opencode serve`, desktop app, and `opencode run`. An event-driven reply cannot serve `run` or other unattended sessions, which reject a pending ask at once. OpenCode awaits evaluate hooks without a timeout, so the plugin bounds each review itself: two model attempts at `timeoutMs` each, plus 15 seconds. Past that the review counts as failed and the human is asked. A deny settled by OpenCode's rules or a managed policy never reaches the hook. On 2.x the reviewer reads the instruction files 2.x itself loads (per directory: `AGENTS.md`, else `CLAUDE.md`). Runtimes without the hook fall back to the event reviewer.
+
 ## Choosing Rules
 
 Use OpenCode's three permission outcomes deliberately:
@@ -159,7 +176,10 @@ The plugin tuple accepts these options:
 | `debug` | `false` | Write the latest 100 privacy-minimized outcomes to a JSONL file. Use `true` for the default path or provide a file path. |
 | `usage` | `false` | Append each model attempt's token counts and cost to an uncapped JSONL ledger. Use `true` for the default path or provide a file path. See [Usage Ledger](#usage-ledger). |
 | `instructions` | `false` | Give the reviewer the project's instruction files. `true` finds the same files OpenCode loads for the session; a list names files explicitly, relative to the session directory or starting with `~/`. See [Project Instructions](#project-instructions). |
-| `maxOutputTokens` | unset | Output-token cap for the reviewer's own requests, from 64 to 1,000,000, set through OpenCode's `chat.params` hook for the reviewer agent only. It covers both model attempts (the fallback runs as the reviewer agent too) and never changes other agents. Use it with a slow local model, where one runaway review would otherwise hold the server for the model's whole output limit. A cut-off reply is an invalid decision, so it fails closed. |
+| `mode` | `"escalate-only"` | `"escalate-only"`: the plugin may only make a request stricter (allow to ask, ask to deny) and never approves one, so an approved request still goes to the human. `"may-allow"`: the plugin may also approve an ask. A request OpenCode marks `required` (a managed-policy ask) is never approved in either mode. See [Modes](#modes). |
+| `reviewAllowed` | `false` | OpenCode 2.x only: also review requests the rules already allow, so the reviewer can escalate them to ask or deny. Each one costs a model call. |
+| `globalConfigDir` | OpenCode's | The global config directory used to find the global `AGENTS.md`. Defaults to `OPENCODE_CONFIG_DIR`, else `$XDG_CONFIG_HOME/opencode`. For a distribution that keeps its config elsewhere. |
+| `maxOutputTokens` | unset | Output-token cap for the reviewer's own requests, from 64 to 1,000,000, set through OpenCode's `chat.params` hook (1.x) or session `generate` hook (2.x) for the reviewer agent only. It covers both model attempts (the fallback runs as the reviewer agent too) and never changes other agents. Use it with a slow local model, where one runaway review would otherwise hold the server for the model's whole output limit. A cut-off reply is an invalid decision, so it fails closed. |
 | `instructionsMaxChars` | `64000` | Cap on the combined instruction text, from 1,000 to 500,000 characters. Over the cap, the middle is cut and the start and end are kept. |
 
 Start with `shadow: true` if you want to observe behavior before enabling automatic replies. Because options are an advanced manual configuration, edit both generated entries so the server and TUI receive identical settings.
@@ -209,6 +229,7 @@ The compatibility baseline was acceptance-tested in the real TUI with:
 - OpenCode stable `1.18.12`
 - OpenCode V2 `0.0.0-beta-202608110357`
 - OpenCode V2 `2.3.0` (server-side review, multi-client deduplication, and fail-closed paths)
+- OpenCode V2 `2.4.5` and `2.5.1` (evaluate-hook review): `opencode run` and a headless `opencode serve` driven through its API, in `may-allow` and `escalate-only` modes, plus a deny verdict from a stub reviewer. The deny reason reached the agent in both versions. The plugin was installed from a local directory. The web UI was not clicked; it uses the same server path as the API test.
 
 Newer V2 builds (September 2026 and later) renamed the permission event payloads (`permission.v2.asked` back to `permission.asked`, and the reusable-pattern field from `always` to `save`); the plugin accepts both shapes. Current V2 builds review permissions on the server; older V2 betas and stable runtimes use the TUI or stable adapter. See the [compatibility notes](docs/COMPATIBILITY_SPIKE.md) for implementation evidence and known protocol differences.
 
