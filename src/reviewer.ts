@@ -36,13 +36,79 @@ export interface ReviewerOverrides {
   onFailure?(request: PermissionRequest, error: unknown): void
 }
 
+export type DecisionSource = "policy" | "model" | "session"
+
+export interface DecisionOutcome {
+  decision: Decision
+  source: DecisionSource
+  input: ReviewInput
+}
+
+export interface Decider {
+  /** Undefined when the signal aborted before a decision. Throws when no decision could be reached. */
+  decide(request: PermissionRequest, signal: AbortSignal): Promise<DecisionOutcome | undefined>
+  dispose(): void
+}
+
+/**
+ * The review itself, shared by the event path (reply to a pending request) and
+ * the V2 evaluate hook (settle the effect before anyone is asked): context,
+ * instruction files, deterministic policy, reused session approvals, then the
+ * model, with concurrent identical requests sharing one model review.
+ */
+export function createDecider(context: RuntimeContext, config: Config, client: ReviewerClient): Decider {
+  const sharedReviews = new Map<string, Promise<Decision>>()
+  const sessionApprovals = new Set<string>()
+  const sharedReviewController = new AbortController()
+  return {
+    async decide(request, signal) {
+      const input = await withInstructions(
+        context,
+        config,
+        request,
+        await collectReviewInput(context, request, config.userMessageCount),
+      )
+      if (signal.aborted) return undefined
+
+      const policyDecision = applyDeterministicPolicy(input)
+      const approvalKey = reusableApprovalKey(config, request, input)
+      const cachedDecision = !policyDecision && approvalKey && sessionApprovals.has(approvalKey)
+        ? {
+            kind: "allow" as const,
+            reasonCode: "session_approval_reused",
+            reason: "Reuses an approved narrow pattern from this session.",
+          }
+        : undefined
+      const reviewKey = concurrentReviewKey(request, input)
+      let shared = sharedReviews.get(reviewKey)
+      if (!policyDecision && !cachedDecision && !shared) {
+        shared = modelDecision(context, client, config, request.id, input, sharedReviewController.signal)
+        sharedReviews.set(reviewKey, shared)
+        void shared.finally(() => {
+          if (sharedReviews.get(reviewKey) === shared) sharedReviews.delete(reviewKey)
+        }).catch(() => undefined)
+      }
+      const decision = policyDecision ?? cachedDecision ?? (await shared!)
+      if (signal.aborted) return undefined
+
+      if (approvalKey && (decision.kind === "allow" || decision.kind === "allow_session")) {
+        sessionApprovals.add(approvalKey)
+      }
+      return { decision, source: decisionSource(policyDecision, cachedDecision), input }
+    },
+    dispose() {
+      sharedReviewController.abort("plugin disposed")
+      sharedReviews.clear()
+      sessionApprovals.clear()
+    },
+  }
+}
+
 export function installReviewer(context: RuntimeContext, overrides: ReviewerOverrides = {}): () => void {
   const config = parseConfig(context.options)
   const client = overrides.client ?? new OpenCodeClientAdapter(context.client)
   const inFlight = new Map<string, AbortController>()
-  const sharedReviews = new Map<string, Promise<Decision>>()
-  const sessionApprovals = new Set<string>()
-  const sharedReviewController = new AbortController()
+  const decider = createDecider(context, config, client)
   const configuredProtocols: PermissionProtocol[] = overrides.protocols ?? ["stable", "v2"]
   const protocols = new Set(configuredProtocols)
   writeDiagnostic(config.diagnosticsPath, {
@@ -69,7 +135,7 @@ export function installReviewer(context: RuntimeContext, overrides: ReviewerOver
     const startedAt = performance.now()
     writeReceived(config, asked)
     inFlight.set(asked.id, controller)
-    void reviewAndReply(context, client, config, asked, controller.signal, overrides, startedAt, sharedReviews, sessionApprovals, sharedReviewController.signal)
+    void reviewAndReply(context, client, config, decider, asked, controller.signal, overrides, startedAt)
       .catch(async (error) => {
         if (controller.signal.aborted) return
         await rejectAfterFailure(context, client, config, asked, startedAt, error, overrides)
@@ -89,7 +155,7 @@ export function installReviewer(context: RuntimeContext, overrides: ReviewerOver
     const startedAt = performance.now()
     writeReceived(config, asked)
     inFlight.set(asked.id, controller)
-    void reviewAndReply(context, client, config, asked, controller.signal, overrides, startedAt, sharedReviews, sessionApprovals, sharedReviewController.signal)
+    void reviewAndReply(context, client, config, decider, asked, controller.signal, overrides, startedAt)
       .catch(async (error) => {
         if (controller.signal.aborted) return
         await rejectAfterFailure(context, client, config, asked, startedAt, error, overrides)
@@ -105,10 +171,8 @@ export function installReviewer(context: RuntimeContext, overrides: ReviewerOver
     offReplied()
     offStableReplied()
     for (const controller of inFlight.values()) controller.abort("plugin disposed")
-    sharedReviewController.abort("plugin disposed")
+    decider.dispose()
     inFlight.clear()
-    sharedReviews.clear()
-    sessionApprovals.clear()
   }
 }
 
@@ -116,57 +180,26 @@ async function reviewAndReply(
   context: RuntimeContext,
   client: ReviewerClient,
   config: Config,
+  decider: Decider,
   request: PermissionRequest,
   parentSignal: AbortSignal,
   overrides: ReviewerOverrides,
   startedAt: number,
-  sharedReviews: Map<string, Promise<Decision>>,
-  sessionApprovals: Set<string>,
-  sharedReviewSignal: AbortSignal,
 ): Promise<void> {
-  const input = await withInstructions(
-    context,
-    config,
-    request,
-    await collectReviewInput(context, request, config.userMessageCount),
-  )
-  if (parentSignal.aborted) return
-
-  const policyDecision = applyDeterministicPolicy(input)
-  const approvalKey = reusableApprovalKey(config, request, input)
-  const cachedDecision = !policyDecision && approvalKey && sessionApprovals.has(approvalKey)
-    ? {
-        kind: "allow" as const,
-        reasonCode: "session_approval_reused",
-        reason: "Reuses an approved narrow pattern from this session.",
-      }
-    : undefined
-  const reviewKey = concurrentReviewKey(request, input)
-  let shared = sharedReviews.get(reviewKey)
-  if (!policyDecision && !cachedDecision && !shared) {
-    shared = modelDecision(context, client, config, request.id, input, sharedReviewSignal)
-    sharedReviews.set(reviewKey, shared)
-    void shared.finally(() => {
-      if (sharedReviews.get(reviewKey) === shared) sharedReviews.delete(reviewKey)
-    }).catch(() => undefined)
-  }
-  const decision = policyDecision ?? cachedDecision ?? (await shared!)
-  if (parentSignal.aborted) return
-
-  if (approvalKey && (decision.kind === "allow" || decision.kind === "allow_session")) {
-    sessionApprovals.add(approvalKey)
-  }
+  const outcome = await decider.decide(request, parentSignal)
+  if (!outcome || parentSignal.aborted) return
+  const { decision, source, input } = outcome
 
   overrides.onDecision?.(request, decision, config.shadow)
   if (config.shadow) {
-    writeDecision(config, request, startedAt, decision, decisionSource(policyDecision, cachedDecision))
+    writeDecision(config, request, startedAt, decision, source)
     return
   }
 
   if (decision.kind === "ask") {
     // No reply, so OpenCode's own permission prompt stays open for the human.
     context.showToast?.({ title: "Needs your approval", message: decision.reason, variant: "info", duration: 8_000 })
-    writeDecision(config, request, startedAt, decision, decisionSource(policyDecision, cachedDecision), "manual")
+    writeDecision(config, request, startedAt, decision, source, "manual")
     return
   }
 
@@ -188,7 +221,7 @@ async function reviewAndReply(
       request,
       startedAt,
       decision,
-      decisionSource(policyDecision, cachedDecision),
+      source,
       result,
       reply === "always" ? "session" : "once",
     )
@@ -203,7 +236,7 @@ async function reviewAndReply(
     protocol: request.protocol,
   })
   context.showToast?.({ title: "Blocked", message: decision.reason, variant: "warning", duration: 4_000 })
-  writeDecision(config, request, startedAt, decision, decisionSource(policyDecision, cachedDecision), result)
+  writeDecision(config, request, startedAt, decision, source, result)
   if (result === "replied") context.resumeAfterDenial?.(request.sessionID, decision.reason, "denied")
 }
 

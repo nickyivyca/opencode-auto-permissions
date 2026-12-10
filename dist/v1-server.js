@@ -23608,13 +23608,54 @@ function isRecord3(value3) {
 }
 
 // src/reviewer.ts
+function createDecider(context3, config, client) {
+  const sharedReviews = new Map;
+  const sessionApprovals = new Set;
+  const sharedReviewController = new AbortController;
+  return {
+    async decide(request3, signal) {
+      const input = await withInstructions(context3, config, request3, await collectReviewInput(context3, request3, config.userMessageCount));
+      if (signal.aborted)
+        return;
+      const policyDecision = applyDeterministicPolicy(input);
+      const approvalKey = reusableApprovalKey(config, request3, input);
+      const cachedDecision = !policyDecision && approvalKey && sessionApprovals.has(approvalKey) ? {
+        kind: "allow",
+        reasonCode: "session_approval_reused",
+        reason: "Reuses an approved narrow pattern from this session."
+      } : undefined;
+      const reviewKey = concurrentReviewKey(request3, input);
+      let shared = sharedReviews.get(reviewKey);
+      if (!policyDecision && !cachedDecision && !shared) {
+        shared = modelDecision(context3, client, config, request3.id, input, sharedReviewController.signal);
+        sharedReviews.set(reviewKey, shared);
+        shared.finally(() => {
+          if (sharedReviews.get(reviewKey) === shared)
+            sharedReviews.delete(reviewKey);
+        }).catch(() => {
+          return;
+        });
+      }
+      const decision = policyDecision ?? cachedDecision ?? await shared;
+      if (signal.aborted)
+        return;
+      if (approvalKey && (decision.kind === "allow" || decision.kind === "allow_session")) {
+        sessionApprovals.add(approvalKey);
+      }
+      return { decision, source: decisionSource(policyDecision, cachedDecision), input };
+    },
+    dispose() {
+      sharedReviewController.abort("plugin disposed");
+      sharedReviews.clear();
+      sessionApprovals.clear();
+    }
+  };
+}
 function installReviewer(context3, overrides = {}) {
   const config = parseConfig(context3.options);
   const client = overrides.client ?? new OpenCodeClientAdapter(context3.client);
   const inFlight = new Map;
-  const sharedReviews = new Map;
-  const sessionApprovals = new Set;
-  const sharedReviewController = new AbortController;
+  const decider = createDecider(context3, config, client);
   const configuredProtocols = overrides.protocols ?? ["stable", "v2"];
   const protocols = new Set(configuredProtocols);
   writeDiagnostic(config.diagnosticsPath, {
@@ -23642,7 +23683,7 @@ function installReviewer(context3, overrides = {}) {
     const startedAt = performance.now();
     writeReceived(config, asked);
     inFlight.set(asked.id, controller);
-    reviewAndReply(context3, client, config, asked, controller.signal, overrides, startedAt, sharedReviews, sessionApprovals, sharedReviewController.signal).catch(async (error) => {
+    reviewAndReply(context3, client, config, decider, asked, controller.signal, overrides, startedAt).catch(async (error) => {
       if (controller.signal.aborted)
         return;
       await rejectAfterFailure(context3, client, config, asked, startedAt, error, overrides);
@@ -23660,7 +23701,7 @@ function installReviewer(context3, overrides = {}) {
     const startedAt = performance.now();
     writeReceived(config, asked);
     inFlight.set(asked.id, controller);
-    reviewAndReply(context3, client, config, asked, controller.signal, overrides, startedAt, sharedReviews, sessionApprovals, sharedReviewController.signal).catch(async (error) => {
+    reviewAndReply(context3, client, config, decider, asked, controller.signal, overrides, startedAt).catch(async (error) => {
       if (controller.signal.aborted)
         return;
       await rejectAfterFailure(context3, client, config, asked, startedAt, error, overrides);
@@ -23676,49 +23717,23 @@ function installReviewer(context3, overrides = {}) {
     offStableReplied();
     for (const controller of inFlight.values())
       controller.abort("plugin disposed");
-    sharedReviewController.abort("plugin disposed");
+    decider.dispose();
     inFlight.clear();
-    sharedReviews.clear();
-    sessionApprovals.clear();
   };
 }
-async function reviewAndReply(context3, client, config, request3, parentSignal, overrides, startedAt, sharedReviews, sessionApprovals, sharedReviewSignal) {
-  const input = await withInstructions(context3, config, request3, await collectReviewInput(context3, request3, config.userMessageCount));
-  if (parentSignal.aborted)
+async function reviewAndReply(context3, client, config, decider, request3, parentSignal, overrides, startedAt) {
+  const outcome = await decider.decide(request3, parentSignal);
+  if (!outcome || parentSignal.aborted)
     return;
-  const policyDecision = applyDeterministicPolicy(input);
-  const approvalKey = reusableApprovalKey(config, request3, input);
-  const cachedDecision = !policyDecision && approvalKey && sessionApprovals.has(approvalKey) ? {
-    kind: "allow",
-    reasonCode: "session_approval_reused",
-    reason: "Reuses an approved narrow pattern from this session."
-  } : undefined;
-  const reviewKey = concurrentReviewKey(request3, input);
-  let shared = sharedReviews.get(reviewKey);
-  if (!policyDecision && !cachedDecision && !shared) {
-    shared = modelDecision(context3, client, config, request3.id, input, sharedReviewSignal);
-    sharedReviews.set(reviewKey, shared);
-    shared.finally(() => {
-      if (sharedReviews.get(reviewKey) === shared)
-        sharedReviews.delete(reviewKey);
-    }).catch(() => {
-      return;
-    });
-  }
-  const decision = policyDecision ?? cachedDecision ?? await shared;
-  if (parentSignal.aborted)
-    return;
-  if (approvalKey && (decision.kind === "allow" || decision.kind === "allow_session")) {
-    sessionApprovals.add(approvalKey);
-  }
+  const { decision, source, input } = outcome;
   overrides.onDecision?.(request3, decision, config.shadow);
   if (config.shadow) {
-    writeDecision(config, request3, startedAt, decision, decisionSource(policyDecision, cachedDecision));
+    writeDecision(config, request3, startedAt, decision, source);
     return;
   }
   if (decision.kind === "ask") {
     context3.showToast?.({ title: "Needs your approval", message: decision.reason, variant: "info", duration: 8000 });
-    writeDecision(config, request3, startedAt, decision, decisionSource(policyDecision, cachedDecision), "manual");
+    writeDecision(config, request3, startedAt, decision, source, "manual");
     return;
   }
   const pending = await isRequestPending(context3, request3);
@@ -23732,7 +23747,7 @@ async function reviewAndReply(context3, client, config, request3, parentSignal, 
       reply,
       protocol: request3.protocol
     });
-    writeDecision(config, request3, startedAt, decision, decisionSource(policyDecision, cachedDecision), result4, reply === "always" ? "session" : "once");
+    writeDecision(config, request3, startedAt, decision, source, result4, reply === "always" ? "session" : "once");
     return;
   }
   const result3 = await client.reply({
@@ -23743,7 +23758,7 @@ async function reviewAndReply(context3, client, config, request3, parentSignal, 
     protocol: request3.protocol
   });
   context3.showToast?.({ title: "Blocked", message: decision.reason, variant: "warning", duration: 4000 });
-  writeDecision(config, request3, startedAt, decision, decisionSource(policyDecision, cachedDecision), result3);
+  writeDecision(config, request3, startedAt, decision, source, result3);
   if (result3 === "replied")
     context3.resumeAfterDenial?.(request3.sessionID, decision.reason, "denied");
 }
