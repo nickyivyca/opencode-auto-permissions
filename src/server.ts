@@ -89,7 +89,7 @@ async function installServerEvaluateReviewer(context: any, config: ReturnType<ty
   const runtime = createServerRuntime(context, config.diagnosticsPath)
   const decider = createDecider(runtime.context, config, new OpenCodeClientAdapter(context))
   writeDiagnostic(config.diagnosticsPath, { timestamp: new Date().toISOString(), event: "plugin_started" })
-  const registration = await installEvaluateHook(context.permission as PermissionHookDomain, decider, config)
+  const registration = await installEvaluateHook(context.permission as PermissionHookDomain, decider, config, context.location)
   return () => {
     void disposeRegistration(registration)
     decider.dispose()

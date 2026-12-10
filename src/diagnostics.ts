@@ -58,6 +58,9 @@ export interface DiagnosticRecord {
   effectBefore?: "allow" | "ask" | "deny"
   effectAfter?: "allow" | "ask" | "deny"
   required?: boolean
+  // Evaluate hook: an allowed shell command escalated because path arguments left the scope.
+  escalatedBy?: "outside_path"
+  outsidePathCount?: number
 }
 
 export function defaultDiagnosticsPath(): string {

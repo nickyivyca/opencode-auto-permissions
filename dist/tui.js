@@ -375,14 +375,158 @@ function isPluginContinuation(text) {
   return text.trimStart().startsWith(AUTO_PERMISSIONS_MESSAGE_PREFIX);
 }
 
+// src/paths.ts
+import { homedir } from "os";
+import { isAbsolute, relative, resolve } from "path";
+var ALWAYS_ALLOWED = [/^\/dev\/(?:null|zero|stdin|stdout|stderr|tty)$/, /^\/dev\/fd\/\d+$/];
+var REDIRECT = /^(?:\d*|&)(?:>>?|<|>\||<>)(.*)$/;
+function shellWords(command) {
+  const words = [];
+  let text = "";
+  let dynamic = false;
+  let quoted = false;
+  let started = false;
+  let quote;
+  const push = () => {
+    if (started)
+      words.push({ text, dynamic, quoted });
+    text = "";
+    dynamic = false;
+    quoted = false;
+    started = false;
+  };
+  for (let index = 0;index < command.length; index++) {
+    const char = command[index];
+    if (quote === "'") {
+      if (char === "'")
+        quote = undefined;
+      else
+        text += char;
+      continue;
+    }
+    if (char === "\\" && index + 1 < command.length) {
+      text += command[++index];
+      started = true;
+      continue;
+    }
+    if (quote === '"') {
+      if (char === '"')
+        quote = undefined;
+      else {
+        if (char === "$" || char === "`")
+          dynamic = true;
+        text += char;
+      }
+      continue;
+    }
+    if (char === "'" || char === '"') {
+      quote = char;
+      quoted = true;
+      started = true;
+      continue;
+    }
+    if (/\s/.test(char)) {
+      push();
+      continue;
+    }
+    if (char === "$" || char === "`")
+      dynamic = true;
+    text += char;
+    started = true;
+  }
+  push();
+  return words;
+}
+function pathArguments(command, home = homedir()) {
+  const words = shellWords(command);
+  const paths = [];
+  const unknown = [];
+  let redirectNext = false;
+  let commandSeen = false;
+  for (const word of words) {
+    let value = word.text;
+    if (!commandSeen && !redirectNext) {
+      if (!word.quoted && /^[A-Za-z_][A-Za-z0-9_]*=/.test(value))
+        continue;
+      commandSeen = true;
+      continue;
+    }
+    if (redirectNext) {
+      redirectNext = false;
+    } else {
+      const redirect = word.quoted ? null : REDIRECT.exec(value);
+      if (redirect) {
+        if (!redirect[1]) {
+          redirectNext = true;
+          continue;
+        }
+        value = redirect[1];
+      } else if (value.startsWith("--") && value.includes("=")) {
+        value = value.slice(value.indexOf("=") + 1);
+      } else if (value.startsWith("-")) {
+        continue;
+      }
+    }
+    const expanded = expandHome(value, home);
+    const candidate = expanded ?? value;
+    if (word.dynamic && /[$`]/.test(expanded === undefined ? value : value.replace(/^(?:\$HOME|\$\{HOME\})/, ""))) {
+      unknown.push(value);
+      continue;
+    }
+    if (candidate.startsWith("/") || candidate.split("/").includes(".."))
+      paths.push(candidate);
+  }
+  return { paths, unknown };
+}
+function expandHome(value, home) {
+  const match = /^(?:~|\$HOME|\$\{HOME\})(?=\/|$)/.exec(value);
+  if (!match)
+    return;
+  return `${home}${value.slice(match[0].length)}`;
+}
+function outsidePaths(command, scope, cwd) {
+  const home = scope.home ?? homedir();
+  const { paths, unknown } = pathArguments(command, home);
+  const outside = [...unknown];
+  for (const path of paths) {
+    const absolute = resolve(cwd, path);
+    if (ALWAYS_ALLOWED.some((pattern) => pattern.test(absolute)))
+      continue;
+    if (scope.roots.some((root) => inside(root, absolute)))
+      continue;
+    if (ruleEffect(scope.rules, absolute) === "allow")
+      continue;
+    outside.push(absolute);
+  }
+  return outside;
+}
+function ruleEffect(rules, path) {
+  let effect = "ask";
+  for (const rule of rules)
+    if (wildcard(rule.path, path))
+      effect = rule.effect;
+  return effect;
+}
+function inside(root, path) {
+  const rel = relative(resolve(root), path);
+  return rel === "" || !rel.startsWith("..") && !isAbsolute(rel);
+}
+function wildcard(pattern, value) {
+  const source = pattern.replace(/[.+^${}()|[\]\\]/g, "\\$&").replace(/\*/g, ".*").replace(/\?/g, ".");
+  return new RegExp(`^${source}$`, "s").test(value);
+}
+function expandRulePath(path, home = homedir()) {
+  return path === "~" ? home : path.startsWith("~/") ? `${home}${path.slice(1)}` : path;
+}
+
 // src/diagnostics.ts
 import { mkdir, open, readFile, writeFile } from "fs/promises";
-import { homedir } from "os";
+import { homedir as homedir2 } from "os";
 import { dirname, join } from "path";
 var MAX_RECORDS = 100;
 var queues = new Map;
 function defaultDiagnosticsPath() {
-  const stateRoot = process.env.XDG_STATE_HOME ?? join(homedir(), ".local", "state");
+  const stateRoot = process.env.XDG_STATE_HOME ?? join(homedir2(), ".local", "state");
   return join(stateRoot, "opencode", "auto-permissions", "decisions.jsonl");
 }
 function writeDiagnostic(path, record) {
@@ -482,10 +626,10 @@ async function appendBounded(path, record) {
 
 // src/usage.ts
 import { appendFile, mkdir as mkdir2 } from "fs/promises";
-import { homedir as homedir2 } from "os";
+import { homedir as homedir3 } from "os";
 import { dirname as dirname2, join as join2 } from "path";
 function defaultUsagePath() {
-  const stateRoot = process.env.XDG_STATE_HOME ?? join2(homedir2(), ".local", "state");
+  const stateRoot = process.env.XDG_STATE_HOME ?? join2(homedir3(), ".local", "state");
   return join2(stateRoot, "opencode", "auto-permissions", "usage.jsonl");
 }
 function writeUsage(path, record) {
@@ -523,8 +667,24 @@ function parseConfig(options) {
     maxOutputTokens: options.maxOutputTokens === undefined ? undefined : boundedInteger(options.maxOutputTokens, 0, 64, 1e6, "maxOutputTokens"),
     mode: parseMode(options.mode),
     reviewAllowed: parseBoolean(options.reviewAllowed, "reviewAllowed"),
-    globalConfigDir: parseOptionalPath(options.globalConfigDir, "globalConfigDir")
+    globalConfigDir: parseOptionalPath(options.globalConfigDir, "globalConfigDir"),
+    outsidePaths: parseOutsidePaths(options.outsidePaths)
   };
+}
+function parseOutsidePaths(value) {
+  if (value === undefined)
+    return;
+  const invalid = () => new Error('Auto Permissions outsidePaths must be a list of { "path": string, "effect": "allow" | "ask" }');
+  if (!Array.isArray(value))
+    throw invalid();
+  return value.map((rule) => {
+    if (typeof rule !== "object" || rule === null)
+      throw invalid();
+    const { path, effect } = rule;
+    if (typeof path !== "string" || !path.trim() || effect !== "allow" && effect !== "ask")
+      throw invalid();
+    return { path: expandRulePath(path.trim()), effect };
+  });
 }
 function parseMode(value) {
   if (value === undefined)
@@ -964,7 +1124,7 @@ function isRecord2(value) {
 // src/instructions.ts
 import { readFile as readFile2, stat } from "fs/promises";
 import { homedir as osHomedir } from "os";
-import { dirname as dirname3, isAbsolute, join as join4, relative, resolve } from "path";
+import { dirname as dirname3, isAbsolute as isAbsolute2, join as join4, relative as relative2, resolve as resolve2 } from "path";
 var OPENING_TAG = "<instruction_file";
 var CLOSING_TAG = "</instruction_file>";
 async function discoverInstructionPaths(location, environment = {}) {
@@ -979,7 +1139,7 @@ async function discoverInstructionPaths(location, environment = {}) {
   ];
   for (const file of globalFiles) {
     if (await exists(file)) {
-      paths.add(resolve(file));
+      paths.add(resolve2(file));
       break;
     }
   }
@@ -989,7 +1149,7 @@ async function discoverInstructionPaths(location, environment = {}) {
       const matches = await findUp(file, location.directory, location.worktree);
       if (matches.length > 0) {
         for (const match of matches)
-          paths.add(resolve(match));
+          paths.add(resolve2(match));
         break;
       }
     }
@@ -1006,20 +1166,20 @@ async function discoverInstructionPathsV2(location, environment = {}) {
   const globalFiles = [join4(configDirectory, "AGENTS.md"), ...claude ? [join4(home, ".claude", "CLAUDE.md")] : []];
   for (const file of globalFiles) {
     if (await exists(file)) {
-      paths.add(resolve(file));
+      paths.add(resolve2(file));
       break;
     }
   }
-  const start = resolve(location.directory);
-  const root = location.projectRoot ? resolve(location.projectRoot) : undefined;
+  const start = resolve2(location.directory);
+  const root = location.projectRoot ? resolve2(location.projectRoot) : undefined;
   if (project && (root === undefined || containsDirectory(root, start))) {
-    const stop = containsDirectory(resolve(home), start) ? resolve(home) : root;
+    const stop = containsDirectory(resolve2(home), start) ? resolve2(home) : root;
     const names = claude ? ["AGENTS.md", "CLAUDE.md"] : ["AGENTS.md"];
     for (const directory2 of ancestors(start, stop)) {
       for (const name of names) {
         const file = join4(directory2, name);
         if (await exists(file)) {
-          paths.add(resolve(file));
+          paths.add(resolve2(file));
           break;
         }
       }
@@ -1045,8 +1205,8 @@ function ancestors(start, stop) {
   return dirs;
 }
 function containsDirectory(parent, child) {
-  const rel = relative(parent, child);
-  return rel === "" || !rel.startsWith("..") && !isAbsolute(rel);
+  const rel = relative2(parent, child);
+  return rel === "" || !rel.startsWith("..") && !isAbsolute2(rel);
 }
 function explicitInstructionPaths(paths, directory2, environment = {}) {
   const env = environment.env ?? process.env;
@@ -1054,9 +1214,9 @@ function explicitInstructionPaths(paths, directory2, environment = {}) {
   return paths.flatMap((path) => {
     if (path.startsWith("~/"))
       return [join4(home, path.slice(2))];
-    if (isAbsolute(path))
-      return [resolve(path)];
-    return directory2 ? [resolve(directory2, path)] : [];
+    if (isAbsolute2(path))
+      return [resolve2(path)];
+    return directory2 ? [resolve2(directory2, path)] : [];
   });
 }
 async function readInstructionFiles(paths, onMissing) {
@@ -1906,11 +2066,11 @@ function diagnosticsPath(options) {
   }
 }
 function delay(milliseconds, signal) {
-  return new Promise((resolve2) => {
-    const timer = setTimeout(resolve2, milliseconds);
+  return new Promise((resolve3) => {
+    const timer = setTimeout(resolve3, milliseconds);
     signal.addEventListener("abort", () => {
       clearTimeout(timer);
-      resolve2();
+      resolve3();
     }, { once: true });
   });
 }
@@ -2022,7 +2182,7 @@ async function listWithRetry(list) {
   return;
 }
 function delay2(milliseconds) {
-  return new Promise((resolve2) => setTimeout(resolve2, milliseconds));
+  return new Promise((resolve3) => setTimeout(resolve3, milliseconds));
 }
 function isRecord5(value) {
   return typeof value === "object" && value !== null && !Array.isArray(value);

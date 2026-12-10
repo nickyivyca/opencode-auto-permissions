@@ -21,7 +21,18 @@ describe("parseConfig", () => {
       mode: "escalate-only",
       reviewAllowed: false,
       globalConfigDir: undefined,
+      outsidePaths: undefined,
     })
+  })
+
+  test("parses outsidePaths, expanding ~, and rejects malformed rules", () => {
+    const parsed = parseConfig({ model: "a/b", outsidePaths: [{ path: "/tmp/*", effect: "allow" }, { path: "~/scratch/*", effect: "allow" }] })
+    expect(parsed.outsidePaths?.[0]).toEqual({ path: "/tmp/*", effect: "allow" })
+    expect(parsed.outsidePaths?.[1]?.path.endsWith("/scratch/*")).toBeTrue()
+    expect(parsed.outsidePaths?.[1]?.path.startsWith("~")).toBeFalse()
+    expect(() => parseConfig({ model: "a/b", outsidePaths: "/tmp/*" })).toThrow()
+    expect(() => parseConfig({ model: "a/b", outsidePaths: [{ path: "/tmp/*", effect: "deny" }] })).toThrow()
+    expect(() => parseConfig({ model: "a/b", outsidePaths: [{ path: "", effect: "allow" }] })).toThrow()
   })
 
   test("parses the evaluate mode and rejects anything else", () => {

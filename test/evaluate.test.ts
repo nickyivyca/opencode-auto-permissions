@@ -178,4 +178,63 @@ describe("installEvaluateHook", () => {
     expect((await app.run(evaluation({ effect: "allow" }))).effect).toBe("allow")
     expect(calls).toBe(0)
   })
+
+  describe("outsidePaths escalation", () => {
+    const location = { directory: "/repo", project: { directory: "/repo" } }
+    const options = { model: "a/b", outsidePaths: [{ path: "/tmp/*", effect: "allow" }, { path: "/tmp/claude-*", effect: "ask" }] }
+
+    test("an allowed shell command inside the project and /tmp is never reviewed", async () => {
+      let calls = 0
+      const app = hookHarness(async () => {
+        calls++
+        return { decision: decisions.deny, source: "model", input: {} as any }
+      })
+      await installEvaluateHook(app.permission, app.decider, parseConfig({ ...options, mode: "may-allow" }), location)
+      for (const command of ["cat src/a.ts", "cp /tmp/a /tmp/b", "ls /repo/sub 2>/dev/null"]) {
+        expect((await app.run(evaluation({ effect: "allow", resources: [command] }))).effect).toBe("allow")
+      }
+      expect(calls).toBe(0)
+    })
+
+    test("an outside path escalates an allowed command to review; may-allow can approve it", async () => {
+      const app = hookHarness(async () => ({ decision: decisions.allow, source: "model", input: {} as any }))
+      await installEvaluateHook(app.permission, app.decider, parseConfig({ ...options, mode: "may-allow" }), location)
+      expect((await app.run(evaluation({ effect: "allow", resources: ["cat /tmp/x ~/.ssh/key"] }))).effect).toBe("allow")
+    })
+
+    test("escalate-only leaves an escalated command to the human; a deny blocks it", async () => {
+      const allow = hookHarness(async () => ({ decision: decisions.allow, source: "model", input: {} as any }))
+      await installEvaluateHook(allow.permission, allow.decider, parseConfig(options), location)
+      expect((await allow.run(evaluation({ effect: "allow", resources: ["cat /etc/passwd"] }))).effect).toBe("ask")
+
+      const deny = hookHarness(async () => ({ decision: decisions.deny, source: "model", input: {} as any }))
+      await installEvaluateHook(deny.permission, deny.decider, parseConfig({ ...options, mode: "may-allow" }), location)
+      expect((await deny.run(evaluation({ effect: "allow", resources: ["cat /tmp/claude-1000/x"] }))).effect).toBe("deny")
+    })
+
+    test("a command that asks by its own rule is still reviewed when its paths are in /tmp", async () => {
+      let calls = 0
+      const app = hookHarness(async () => {
+        calls++
+        return { decision: decisions.allow, source: "model", input: {} as any }
+      })
+      await installEvaluateHook(app.permission, app.decider, parseConfig({ ...options, mode: "may-allow" }), location)
+      expect((await app.run(evaluation({ effect: "ask", resources: ["rm -rf /tmp/build"] }))).effect).toBe("allow")
+      expect(calls).toBe(1)
+    })
+
+    test("off without the option; non-shell actions are left to OpenCode's external_directory", async () => {
+      let calls = 0
+      const app = hookHarness(async () => {
+        calls++
+        return { decision: decisions.deny, source: "model", input: {} as any }
+      })
+      await installEvaluateHook(app.permission, app.decider, parseConfig({ model: "a/b" }), location)
+      expect((await app.run(evaluation({ effect: "allow", resources: ["cat /etc/passwd"] }))).effect).toBe("allow")
+      const scoped = hookHarness(app.decider.decide)
+      await installEvaluateHook(scoped.permission, scoped.decider, parseConfig(options), location)
+      expect((await scoped.run(evaluation({ effect: "allow", action: "read", resources: ["/etc/passwd"] }))).effect).toBe("allow")
+      expect(calls).toBe(0)
+    })
+  })
 })

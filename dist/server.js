@@ -22624,14 +22624,158 @@ Decision rules:
 Submit the final decision through the requested output format. When structured output is unavailable, return only the equivalent JSON object without Markdown fences.`;
 var REVIEWER_SYSTEM_PROMPT = reviewerSystemPrompt(false);
 
+// src/paths.ts
+import { homedir } from "os";
+import { isAbsolute, relative, resolve as resolve2 } from "path";
+var ALWAYS_ALLOWED = [/^\/dev\/(?:null|zero|stdin|stdout|stderr|tty)$/, /^\/dev\/fd\/\d+$/];
+var REDIRECT = /^(?:\d*|&)(?:>>?|<|>\||<>)(.*)$/;
+function shellWords(command) {
+  const words = [];
+  let text = "";
+  let dynamic = false;
+  let quoted = false;
+  let started = false;
+  let quote;
+  const push = () => {
+    if (started)
+      words.push({ text, dynamic, quoted });
+    text = "";
+    dynamic = false;
+    quoted = false;
+    started = false;
+  };
+  for (let index2 = 0;index2 < command.length; index2++) {
+    const char = command[index2];
+    if (quote === "'") {
+      if (char === "'")
+        quote = undefined;
+      else
+        text += char;
+      continue;
+    }
+    if (char === "\\" && index2 + 1 < command.length) {
+      text += command[++index2];
+      started = true;
+      continue;
+    }
+    if (quote === '"') {
+      if (char === '"')
+        quote = undefined;
+      else {
+        if (char === "$" || char === "`")
+          dynamic = true;
+        text += char;
+      }
+      continue;
+    }
+    if (char === "'" || char === '"') {
+      quote = char;
+      quoted = true;
+      started = true;
+      continue;
+    }
+    if (/\s/.test(char)) {
+      push();
+      continue;
+    }
+    if (char === "$" || char === "`")
+      dynamic = true;
+    text += char;
+    started = true;
+  }
+  push();
+  return words;
+}
+function pathArguments(command, home = homedir()) {
+  const words = shellWords(command);
+  const paths = [];
+  const unknown2 = [];
+  let redirectNext = false;
+  let commandSeen = false;
+  for (const word of words) {
+    let value3 = word.text;
+    if (!commandSeen && !redirectNext) {
+      if (!word.quoted && /^[A-Za-z_][A-Za-z0-9_]*=/.test(value3))
+        continue;
+      commandSeen = true;
+      continue;
+    }
+    if (redirectNext) {
+      redirectNext = false;
+    } else {
+      const redirect = word.quoted ? null : REDIRECT.exec(value3);
+      if (redirect) {
+        if (!redirect[1]) {
+          redirectNext = true;
+          continue;
+        }
+        value3 = redirect[1];
+      } else if (value3.startsWith("--") && value3.includes("=")) {
+        value3 = value3.slice(value3.indexOf("=") + 1);
+      } else if (value3.startsWith("-")) {
+        continue;
+      }
+    }
+    const expanded = expandHome(value3, home);
+    const candidate = expanded ?? value3;
+    if (word.dynamic && /[$`]/.test(expanded === undefined ? value3 : value3.replace(/^(?:\$HOME|\$\{HOME\})/, ""))) {
+      unknown2.push(value3);
+      continue;
+    }
+    if (candidate.startsWith("/") || candidate.split("/").includes(".."))
+      paths.push(candidate);
+  }
+  return { paths, unknown: unknown2 };
+}
+function expandHome(value3, home) {
+  const match8 = /^(?:~|\$HOME|\$\{HOME\})(?=\/|$)/.exec(value3);
+  if (!match8)
+    return;
+  return `${home}${value3.slice(match8[0].length)}`;
+}
+function outsidePaths(command, scope3, cwd) {
+  const home = scope3.home ?? homedir();
+  const { paths, unknown: unknown2 } = pathArguments(command, home);
+  const outside = [...unknown2];
+  for (const path of paths) {
+    const absolute = resolve2(cwd, path);
+    if (ALWAYS_ALLOWED.some((pattern) => pattern.test(absolute)))
+      continue;
+    if (scope3.roots.some((root) => inside(root, absolute)))
+      continue;
+    if (ruleEffect(scope3.rules, absolute) === "allow")
+      continue;
+    outside.push(absolute);
+  }
+  return outside;
+}
+function ruleEffect(rules, path) {
+  let effect2 = "ask";
+  for (const rule of rules)
+    if (wildcard(rule.path, path))
+      effect2 = rule.effect;
+  return effect2;
+}
+function inside(root, path) {
+  const rel = relative(resolve2(root), path);
+  return rel === "" || !rel.startsWith("..") && !isAbsolute(rel);
+}
+function wildcard(pattern, value3) {
+  const source = pattern.replace(/[.+^${}()|[\]\\]/g, "\\$&").replace(/\*/g, ".*").replace(/\?/g, ".");
+  return new RegExp(`^${source}$`, "s").test(value3);
+}
+function expandRulePath(path, home = homedir()) {
+  return path === "~" ? home : path.startsWith("~/") ? `${home}${path.slice(1)}` : path;
+}
+
 // src/diagnostics.ts
 import { mkdir, open, readFile, writeFile } from "fs/promises";
-import { homedir } from "os";
+import { homedir as homedir2 } from "os";
 import { dirname, join as join2 } from "path";
 var MAX_RECORDS = 100;
 var queues = new Map;
 function defaultDiagnosticsPath() {
-  const stateRoot = process.env.XDG_STATE_HOME ?? join2(homedir(), ".local", "state");
+  const stateRoot = process.env.XDG_STATE_HOME ?? join2(homedir2(), ".local", "state");
   return join2(stateRoot, "opencode", "auto-permissions", "decisions.jsonl");
 }
 function writeDiagnostic(path, record2) {
@@ -22731,10 +22875,10 @@ async function appendBounded(path, record2) {
 
 // src/usage.ts
 import { appendFile, mkdir as mkdir2 } from "fs/promises";
-import { homedir as homedir2 } from "os";
+import { homedir as homedir3 } from "os";
 import { dirname as dirname2, join as join3 } from "path";
 function defaultUsagePath() {
-  const stateRoot = process.env.XDG_STATE_HOME ?? join3(homedir2(), ".local", "state");
+  const stateRoot = process.env.XDG_STATE_HOME ?? join3(homedir3(), ".local", "state");
   return join3(stateRoot, "opencode", "auto-permissions", "usage.jsonl");
 }
 function writeUsage(path, record2) {
@@ -22772,8 +22916,24 @@ function parseConfig(options2) {
     maxOutputTokens: options2.maxOutputTokens === undefined ? undefined : boundedInteger(options2.maxOutputTokens, 0, 64, 1e6, "maxOutputTokens"),
     mode: parseMode(options2.mode),
     reviewAllowed: parseBoolean(options2.reviewAllowed, "reviewAllowed"),
-    globalConfigDir: parseOptionalPath(options2.globalConfigDir, "globalConfigDir")
+    globalConfigDir: parseOptionalPath(options2.globalConfigDir, "globalConfigDir"),
+    outsidePaths: parseOutsidePaths(options2.outsidePaths)
   };
+}
+function parseOutsidePaths(value3) {
+  if (value3 === undefined)
+    return;
+  const invalid2 = () => new Error('Auto Permissions outsidePaths must be a list of { "path": string, "effect": "allow" | "ask" }');
+  if (!Array.isArray(value3))
+    throw invalid2();
+  return value3.map((rule) => {
+    if (typeof rule !== "object" || rule === null)
+      throw invalid2();
+    const { path, effect: effect2 } = rule;
+    if (typeof path !== "string" || !path.trim() || effect2 !== "allow" && effect2 !== "ask")
+      throw invalid2();
+    return { path: expandRulePath(path.trim()), effect: effect2 };
+  });
 }
 function parseMode(value3) {
   if (value3 === undefined)
@@ -23090,14 +23250,29 @@ function shouldReview(event, config) {
 function evaluationBudgetMs(config) {
   return config.timeoutMs * 2 + 15000;
 }
-function installEvaluateHook(permission, decider, config) {
+function outsidePathCount(event, config, location) {
+  if (!config.outsidePaths || event.effect !== "allow")
+    return 0;
+  if (event.action !== "shell" && event.action !== "bash")
+    return 0;
+  const cwd = location?.directory;
+  if (!cwd)
+    return 0;
+  const roots = [cwd, ...location?.project?.directory ? [location.project.directory] : []];
+  return event.resources.reduce((count, command) => count + outsidePaths(command, { roots, rules: config.outsidePaths }, cwd).length, 0);
+}
+function installEvaluateHook(permission, decider, config, location) {
   return permission.hook("evaluate", async (event) => {
-    if (!shouldReview(event, config))
+    if (event.agent === REVIEWER_AGENT_ID)
+      return;
+    const outside = outsidePathCount(event, config, location);
+    if (outside === 0 && !shouldReview(event, config))
       return;
     const request3 = evaluationRequest(event);
     if (!request3)
       return;
-    const before = event.effect;
+    const original = event.effect;
+    const before = outside > 0 ? "ask" : original;
     const required3 = event.metadata?.required === true;
     const startedAt = performance.now();
     writeDiagnostic(config.diagnosticsPath, {
@@ -23108,7 +23283,8 @@ function installEvaluateHook(permission, decider, config) {
       protocol: "v2-evaluate",
       action: request3.action,
       resourceCount: request3.resources.length,
-      effectBefore: before
+      effectBefore: original,
+      ...outside > 0 ? { escalatedBy: "outside_path", outsidePathCount: outside } : {}
     });
     const controller = new AbortController;
     let timer;
@@ -23141,8 +23317,9 @@ function installEvaluateHook(permission, decider, config) {
       resourceCount: request3.resources.length,
       elapsedMs: Math.round(performance.now() - startedAt),
       mode: config.mode,
-      effectBefore: before,
-      effectAfter: config.shadow ? before : settled.effect,
+      effectBefore: original,
+      effectAfter: config.shadow ? original : settled.effect,
+      ...outside > 0 ? { escalatedBy: "outside_path", outsidePathCount: outside } : {},
       ...required3 ? { required: true } : {},
       shadow: config.shadow
     };
@@ -23520,7 +23697,7 @@ function isRecord2(value3) {
 // src/instructions.ts
 import { readFile as readFile2, stat } from "fs/promises";
 import { homedir as osHomedir } from "os";
-import { dirname as dirname3, isAbsolute, join as join5, relative, resolve as resolve2 } from "path";
+import { dirname as dirname3, isAbsolute as isAbsolute2, join as join5, relative as relative2, resolve as resolve3 } from "path";
 var OPENING_TAG = "<instruction_file";
 var CLOSING_TAG = "</instruction_file>";
 async function discoverInstructionPaths(location, environment = {}) {
@@ -23535,7 +23712,7 @@ async function discoverInstructionPaths(location, environment = {}) {
   ];
   for (const file of globalFiles) {
     if (await exists2(file)) {
-      paths.add(resolve2(file));
+      paths.add(resolve3(file));
       break;
     }
   }
@@ -23545,7 +23722,7 @@ async function discoverInstructionPaths(location, environment = {}) {
       const matches = await findUp(file, location.directory, location.worktree);
       if (matches.length > 0) {
         for (const match8 of matches)
-          paths.add(resolve2(match8));
+          paths.add(resolve3(match8));
         break;
       }
     }
@@ -23562,20 +23739,20 @@ async function discoverInstructionPathsV2(location, environment = {}) {
   const globalFiles = [join5(configDirectory, "AGENTS.md"), ...claude ? [join5(home, ".claude", "CLAUDE.md")] : []];
   for (const file of globalFiles) {
     if (await exists2(file)) {
-      paths.add(resolve2(file));
+      paths.add(resolve3(file));
       break;
     }
   }
-  const start = resolve2(location.directory);
-  const root = location.projectRoot ? resolve2(location.projectRoot) : undefined;
+  const start = resolve3(location.directory);
+  const root = location.projectRoot ? resolve3(location.projectRoot) : undefined;
   if (project && (root === undefined || containsDirectory(root, start))) {
-    const stop = containsDirectory(resolve2(home), start) ? resolve2(home) : root;
+    const stop = containsDirectory(resolve3(home), start) ? resolve3(home) : root;
     const names = claude ? ["AGENTS.md", "CLAUDE.md"] : ["AGENTS.md"];
     for (const directory2 of ancestors(start, stop)) {
       for (const name of names) {
         const file = join5(directory2, name);
         if (await exists2(file)) {
-          paths.add(resolve2(file));
+          paths.add(resolve3(file));
           break;
         }
       }
@@ -23601,8 +23778,8 @@ function ancestors(start, stop) {
   return dirs;
 }
 function containsDirectory(parent, child) {
-  const rel = relative(parent, child);
-  return rel === "" || !rel.startsWith("..") && !isAbsolute(rel);
+  const rel = relative2(parent, child);
+  return rel === "" || !rel.startsWith("..") && !isAbsolute2(rel);
 }
 function explicitInstructionPaths(paths, directory2, environment = {}) {
   const env = environment.env ?? process.env;
@@ -23610,9 +23787,9 @@ function explicitInstructionPaths(paths, directory2, environment = {}) {
   return paths.flatMap((path) => {
     if (path.startsWith("~/"))
       return [join5(home, path.slice(2))];
-    if (isAbsolute(path))
-      return [resolve2(path)];
-    return directory2 ? [resolve2(directory2, path)] : [];
+    if (isAbsolute2(path))
+      return [resolve3(path)];
+    return directory2 ? [resolve3(directory2, path)] : [];
   });
 }
 async function readInstructionFiles(paths, onMissing) {
@@ -24462,11 +24639,11 @@ function diagnosticsPath(options2) {
   }
 }
 function delay3(milliseconds, signal) {
-  return new Promise((resolve3) => {
-    const timer = setTimeout(resolve3, milliseconds);
+  return new Promise((resolve4) => {
+    const timer = setTimeout(resolve4, milliseconds);
     signal.addEventListener("abort", () => {
       clearTimeout(timer);
-      resolve3();
+      resolve4();
     }, { once: true });
   });
 }
@@ -24567,7 +24744,7 @@ async function installServerEvaluateReviewer(context3, config) {
   const runtime = createServerRuntime(context3, config.diagnosticsPath);
   const decider = createDecider(runtime.context, config, new OpenCodeClientAdapter(context3));
   writeDiagnostic(config.diagnosticsPath, { timestamp: new Date().toISOString(), event: "plugin_started" });
-  const registration = await installEvaluateHook(context3.permission, decider, config);
+  const registration = await installEvaluateHook(context3.permission, decider, config, context3.location);
   return () => {
     disposeRegistration(registration);
     decider.dispose();

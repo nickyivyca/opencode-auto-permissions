@@ -1,4 +1,5 @@
 import type { ReviewModel } from "./types.ts"
+import { expandRulePath, type OutsidePathRule } from "./paths.ts"
 import { defaultDiagnosticsPath } from "./diagnostics.ts"
 import { defaultUsagePath } from "./usage.ts"
 
@@ -34,6 +35,9 @@ export interface Config {
   // OpenCode's global config directory, for the instruction-file lookup. Undefined = OpenCode's own
   // default (OPENCODE_CONFIG_DIR, else $XDG_CONFIG_HOME/opencode). A distribution can name its own.
   globalConfigDir: string | undefined
+  // V2 evaluate hook only: send shell commands whose path arguments leave the project and these
+  // allowed folders to review, even when the rules allow them. Undefined = off.
+  outsidePaths: OutsidePathRule[] | undefined
 }
 
 export function parseConfig(options: Readonly<Record<string, unknown>>): Config {
@@ -74,7 +78,20 @@ export function parseConfig(options: Readonly<Record<string, unknown>>): Config 
     mode: parseMode(options.mode),
     reviewAllowed: parseBoolean(options.reviewAllowed, "reviewAllowed"),
     globalConfigDir: parseOptionalPath(options.globalConfigDir, "globalConfigDir"),
+    outsidePaths: parseOutsidePaths(options.outsidePaths),
   }
+}
+
+function parseOutsidePaths(value: unknown): OutsidePathRule[] | undefined {
+  if (value === undefined) return undefined
+  const invalid = () => new Error('Auto Permissions outsidePaths must be a list of { "path": string, "effect": "allow" | "ask" }')
+  if (!Array.isArray(value)) throw invalid()
+  return value.map((rule) => {
+    if (typeof rule !== "object" || rule === null) throw invalid()
+    const { path, effect } = rule as Record<string, unknown>
+    if (typeof path !== "string" || !path.trim() || (effect !== "allow" && effect !== "ask")) throw invalid()
+    return { path: expandRulePath(path.trim()), effect }
+  })
 }
 
 function parseMode(value: unknown): Config["mode"] {

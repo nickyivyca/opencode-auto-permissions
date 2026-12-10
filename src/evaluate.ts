@@ -5,6 +5,7 @@ import { denialContinuation, normalizeAskedEvent } from "./context.ts"
 import { describeError, failureCategory, writeDiagnostic } from "./diagnostics.ts"
 import type { Decider, DecisionSource } from "./reviewer.ts"
 import type { Decision, PermissionRequest } from "./types.ts"
+import { outsidePaths } from "./paths.ts"
 
 export type PermissionEffect = "allow" | "ask" | "deny"
 
@@ -86,16 +87,48 @@ export function evaluationBudgetMs(config: Pick<Config, "timeoutMs">): number {
   return config.timeoutMs * 2 + 15_000
 }
 
+/** The session's folders, for outside-path routing: its location and project root. */
+export interface EvaluateLocation {
+  directory?: string
+  project?: { directory?: string }
+}
+
+/**
+ * With `outsidePaths` set, an allowed shell command whose path arguments leave
+ * the project and the allowed folders is escalated to ask and reviewed. Returns
+ * how many such arguments there are; 0 when there is nothing to escalate.
+ */
+export function outsidePathCount(
+  event: PermissionEvaluation,
+  config: Pick<Config, "outsidePaths">,
+  location: EvaluateLocation | undefined,
+): number {
+  if (!config.outsidePaths || event.effect !== "allow") return 0
+  if (event.action !== "shell" && event.action !== "bash") return 0
+  const cwd = location?.directory
+  if (!cwd) return 0
+  const roots = [cwd, ...(location?.project?.directory ? [location.project.directory] : [])]
+  return event.resources.reduce(
+    (count, command) => count + outsidePaths(command, { roots, rules: config.outsidePaths! }, cwd).length,
+    0,
+  )
+}
+
 export function installEvaluateHook(
   permission: PermissionHookDomain,
   decider: Decider,
   config: Config,
+  location?: EvaluateLocation,
 ): Promise<unknown> {
   return permission.hook("evaluate", async (event) => {
-    if (!shouldReview(event, config)) return
+    if (event.agent === REVIEWER_AGENT_ID) return
+    const outside = outsidePathCount(event, config, location)
+    if (outside === 0 && !shouldReview(event, config)) return
     const request = evaluationRequest(event)
     if (!request) return
-    const before = event.effect
+    const original = event.effect
+    // An escalated request is reviewed as an ask: the verdict then settles it like any other ask.
+    const before: PermissionEffect = outside > 0 ? "ask" : original
     const required = event.metadata?.required === true
     const startedAt = performance.now()
     writeDiagnostic(config.diagnosticsPath, {
@@ -106,7 +139,8 @@ export function installEvaluateHook(
       protocol: "v2-evaluate" as const,
       action: request.action,
       resourceCount: request.resources.length,
-      effectBefore: before,
+      effectBefore: original,
+      ...(outside > 0 ? { escalatedBy: "outside_path" as const, outsidePathCount: outside } : {}),
     })
 
     const controller = new AbortController()
@@ -141,8 +175,9 @@ export function installEvaluateHook(
       resourceCount: request.resources.length,
       elapsedMs: Math.round(performance.now() - startedAt),
       mode: config.mode,
-      effectBefore: before,
-      effectAfter: config.shadow ? before : settled.effect,
+      effectBefore: original,
+      effectAfter: config.shadow ? original : settled.effect,
+      ...(outside > 0 ? { escalatedBy: "outside_path" as const, outsidePathCount: outside } : {}),
       ...(required ? { required: true } : {}),
       shadow: config.shadow,
     }
