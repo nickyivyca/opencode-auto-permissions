@@ -44,7 +44,9 @@ describe("OpenCodeClientAdapter", () => {
       agent: "auto-permissions-reviewer",
       model: { providerID: "example", id: "luna-5.6" },
     })
-    expect(calls[0]?.input).not.toHaveProperty("permissions")
+    // Every reviewer session denies everything at session level, which wins over global allows,
+    // so the reviewer request carries no tools.
+    expect(calls[0]?.input.permissions).toEqual([{ action: "*", resource: "*", effect: "deny" }])
     expect(calls[3]?.input).toEqual({ sessionID: "ses_parent", requestID: "per_1", decision: "once" })
   })
 

@@ -841,7 +841,7 @@ Example: {"decision":"allow","reasonCode":"authorized_action","reason":"The acti
         agent: REVIEWER_AGENT_ID,
         model: input.model,
         location: { directory: REVIEWER_DIRECTORY },
-        ...isOpenCodeProvider(input.model) ? { permissions: reviewerSessionPermissions(input.model) } : {}
+        permissions: reviewerSessionPermissions(input.model)
       }, { signal: input.signal }));
       if (!isRecord2(session) || typeof session.id !== "string")
         throw new Error("OpenCode failed to create a reviewer session");

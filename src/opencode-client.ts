@@ -272,9 +272,10 @@ export class OpenCodeClientAdapter implements ReviewerClient {
         agent: REVIEWER_AGENT_ID,
         model: input.model,
         location: { directory: REVIEWER_DIRECTORY },
-        ...(isOpenCodeProvider(input.model)
-          ? { permissions: reviewerSessionPermissions(input.model) }
-          : {}),
+        // Always, not only for the free tier: session rules apply after the agent's and the global
+        // config's, so this deny is what wins over a global "shell *: allow". 2.x drops a wholly
+        // denied tool from the request, so the reviewer is offered no tool at all.
+        permissions: reviewerSessionPermissions(input.model),
       }, { signal: input.signal }))
       if (!isRecord(session) || typeof session.id !== "string") throw new Error("OpenCode failed to create a reviewer session")
       sessionID = session.id
