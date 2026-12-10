@@ -22769,8 +22769,30 @@ function parseConfig(options2) {
     usagePath: parseUsagePath(options2.usage),
     instructions: parseInstructions(options2.instructions),
     instructionsMaxChars: boundedInteger(options2.instructionsMaxChars, DEFAULT_INSTRUCTIONS_MAX_CHARS, 1000, 500000, "instructionsMaxChars"),
-    maxOutputTokens: options2.maxOutputTokens === undefined ? undefined : boundedInteger(options2.maxOutputTokens, 0, 64, 1e6, "maxOutputTokens")
+    maxOutputTokens: options2.maxOutputTokens === undefined ? undefined : boundedInteger(options2.maxOutputTokens, 0, 64, 1e6, "maxOutputTokens"),
+    mode: parseMode(options2.mode),
+    reviewAllowed: parseBoolean(options2.reviewAllowed, "reviewAllowed"),
+    globalConfigDir: parseOptionalPath(options2.globalConfigDir, "globalConfigDir")
   };
+}
+function parseMode(value3) {
+  if (value3 === undefined)
+    return "escalate-only";
+  if (value3 === "escalate-only" || value3 === "may-allow")
+    return value3;
+  throw new Error('Auto Permissions mode must be "escalate-only" or "may-allow"');
+}
+function parseBoolean(value3, name) {
+  if (value3 === undefined || typeof value3 === "boolean")
+    return value3 === true;
+  throw new Error(`Auto Permissions ${name} must be true or false`);
+}
+function parseOptionalPath(value3, name) {
+  if (value3 === undefined)
+    return;
+  if (typeof value3 === "string" && value3.trim())
+    return value3.trim();
+  throw new Error(`Auto Permissions ${name} must be a non-empty path`);
 }
 function parseModel(value3, variant) {
   if (value3 === undefined)
@@ -23025,8 +23047,134 @@ function isPluginContinuation(text) {
   return text.trimStart().startsWith(AUTO_PERMISSIONS_MESSAGE_PREFIX);
 }
 
-// src/opencode-client.ts
+// src/evaluate.ts
 import { randomUUID } from "crypto";
+function settleEffect(before, outcome, config, required3) {
+  if (before === "deny")
+    return { effect: "deny" };
+  if ("failure" in outcome)
+    return { effect: "ask" };
+  const { decision } = outcome;
+  switch (decision.kind) {
+    case "deny":
+      return { effect: "deny", message: denialContinuation(decision.reason, "denied") };
+    case "ask":
+      return { effect: "ask" };
+    case "allow":
+    case "allow_session":
+      if (before === "ask" && config.mode === "may-allow" && !required3)
+        return { effect: "allow" };
+      return { effect: before };
+  }
+}
+function evaluationRequest(event) {
+  return normalizeAskedEvent({
+    type: "permission.v2.asked",
+    data: {
+      id: `eval_${randomUUID()}`,
+      sessionID: event.sessionID,
+      action: event.action,
+      resources: [...event.resources],
+      save: [],
+      ...event.source ? { source: event.source } : {}
+    }
+  });
+}
+function shouldReview(event, config) {
+  if (event.agent === REVIEWER_AGENT_ID)
+    return false;
+  if (event.effect === "ask")
+    return true;
+  return event.effect === "allow" && config.reviewAllowed;
+}
+function evaluationBudgetMs(config) {
+  return config.timeoutMs * 2 + 15000;
+}
+function installEvaluateHook(permission, decider, config) {
+  return permission.hook("evaluate", async (event) => {
+    if (!shouldReview(event, config))
+      return;
+    const request3 = evaluationRequest(event);
+    if (!request3)
+      return;
+    const before = event.effect;
+    const required3 = event.metadata?.required === true;
+    const startedAt = performance.now();
+    writeDiagnostic(config.diagnosticsPath, {
+      timestamp: new Date().toISOString(),
+      event: "request_received",
+      requestID: request3.id,
+      sessionID: request3.sessionID,
+      protocol: "v2-evaluate",
+      action: request3.action,
+      resourceCount: request3.resources.length,
+      effectBefore: before
+    });
+    const controller = new AbortController;
+    let timer;
+    const budget = new Promise((_resolve, reject) => {
+      timer = setTimeout(() => {
+        controller.abort("evaluate budget exceeded");
+        reject(new Error("Permission review timed out"));
+      }, evaluationBudgetMs(config));
+    });
+    let outcome;
+    let source;
+    try {
+      const result3 = await Promise.race([decider.decide(request3, controller.signal), budget]);
+      if (!result3)
+        throw new Error("Permission review timed out");
+      outcome = { decision: result3.decision };
+      source = result3.source;
+    } catch (error) {
+      outcome = { failure: error };
+    } finally {
+      clearTimeout(timer);
+    }
+    const settled = settleEffect(before, outcome, config, required3);
+    const common = {
+      timestamp: new Date().toISOString(),
+      requestID: request3.id,
+      sessionID: request3.sessionID,
+      protocol: "v2-evaluate",
+      action: request3.action,
+      resourceCount: request3.resources.length,
+      elapsedMs: Math.round(performance.now() - startedAt),
+      mode: config.mode,
+      effectBefore: before,
+      effectAfter: config.shadow ? before : settled.effect,
+      ...required3 ? { required: true } : {},
+      shadow: config.shadow
+    };
+    if ("failure" in outcome) {
+      const described = describeError(outcome.failure);
+      writeDiagnostic(config.diagnosticsPath, {
+        ...common,
+        event: "failure",
+        failureCategory: failureCategory(outcome.failure),
+        errorName: described.name,
+        errorMessage: described.message
+      });
+    } else {
+      writeDiagnostic(config.diagnosticsPath, {
+        ...common,
+        event: "decision",
+        ...source ? { source } : {},
+        decision: outcome.decision.kind,
+        reasonCode: outcome.decision.reasonCode,
+        reason: outcome.decision.reason
+      });
+    }
+    if (config.shadow)
+      return;
+    event.effect = settled.effect;
+    if (settled.message)
+      event.message = settled.message;
+  });
+}
+
+// src/opencode-client.ts
+import { randomUUID as randomUUID2 } from "crypto";
 import { mkdir as mkdir3 } from "fs/promises";
 import { tmpdir } from "os";
 import { join as join4 } from "path";
@@ -23035,7 +23183,7 @@ var REVIEWER_PERMISSIONS = [
   { permission: "StructuredOutput", pattern: "*", action: "allow" }
 ];
 var REVIEWER_DIRECTORY = join4(tmpdir(), "opencode-auto-permissions", "reviewer");
-var REVIEWER_READ_DISABLED = join4(REVIEWER_DIRECTORY, `.read-disabled-${randomUUID()}`, "*");
+var REVIEWER_READ_DISABLED = join4(REVIEWER_DIRECTORY, `.read-disabled-${randomUUID2()}`, "*");
 var REVIEWER_SESSION_TITLE = "Auto Permissions review";
 function isOpenCodeProvider(model) {
   return model.providerID === "opencode";
@@ -23372,14 +23520,14 @@ function isRecord2(value3) {
 // src/instructions.ts
 import { readFile as readFile2, stat } from "fs/promises";
 import { homedir as osHomedir } from "os";
-import { dirname as dirname3, isAbsolute, join as join5, resolve as resolve2 } from "path";
+import { dirname as dirname3, isAbsolute, join as join5, relative, resolve as resolve2 } from "path";
 var OPENING_TAG = "<instruction_file";
 var CLOSING_TAG = "</instruction_file>";
 async function discoverInstructionPaths(location, environment = {}) {
   const env = environment.env ?? process.env;
   const home = environment.homedir ?? osHomedir();
   const disableClaudeCode = effectBoolean(env.OPENCODE_DISABLE_CLAUDE_CODE) || effectBoolean(env.OPENCODE_DISABLE_CLAUDE_CODE_PROMPT);
-  const configDirectory = env.OPENCODE_CONFIG_DIR ?? join5(env.XDG_CONFIG_HOME || join5(home, ".config"), "opencode");
+  const configDirectory = globalConfigDirectory(env, home, environment.globalConfigDir);
   const paths = new Set;
   const globalFiles = [
     join5(configDirectory, "AGENTS.md"),
@@ -23403,6 +23551,58 @@ async function discoverInstructionPaths(location, environment = {}) {
     }
   }
   return [...paths];
+}
+async function discoverInstructionPathsV2(location, environment = {}) {
+  const env = environment.env ?? process.env;
+  const home = environment.homedir ?? env.OPENCODE_TEST_HOME ?? osHomedir();
+  const claude = !(truthy(env.OPENCODE_DISABLE_CLAUDE_CODE) || truthy(env.OPENCODE_DISABLE_CLAUDE_CODE_PROMPT));
+  const project = !truthy(env.OPENCODE_CONFIG_PROJECT_DISABLE ?? env.OPENCODE_DISABLE_PROJECT_CONFIG);
+  const configDirectory = globalConfigDirectory(env, home, environment.globalConfigDir);
+  const paths = new Set;
+  const globalFiles = [join5(configDirectory, "AGENTS.md"), ...claude ? [join5(home, ".claude", "CLAUDE.md")] : []];
+  for (const file of globalFiles) {
+    if (await exists2(file)) {
+      paths.add(resolve2(file));
+      break;
+    }
+  }
+  const start = resolve2(location.directory);
+  const root = location.projectRoot ? resolve2(location.projectRoot) : undefined;
+  if (project && (root === undefined || containsDirectory(root, start))) {
+    const stop = containsDirectory(resolve2(home), start) ? resolve2(home) : root;
+    const names = claude ? ["AGENTS.md", "CLAUDE.md"] : ["AGENTS.md"];
+    for (const directory2 of ancestors(start, stop)) {
+      for (const name of names) {
+        const file = join5(directory2, name);
+        if (await exists2(file)) {
+          paths.add(resolve2(file));
+          break;
+        }
+      }
+    }
+  }
+  return [...paths];
+}
+function globalConfigDirectory(env, home, override) {
+  return override ?? env.OPENCODE_CONFIG_DIR ?? join5(env.XDG_CONFIG_HOME || join5(home, ".config"), "opencode");
+}
+function ancestors(start, stop) {
+  const dirs = [];
+  let current = start;
+  while (true) {
+    dirs.push(current);
+    if (stop !== undefined && current === stop)
+      break;
+    const parent = dirname3(current);
+    if (parent === current)
+      break;
+    current = parent;
+  }
+  return dirs;
+}
+function containsDirectory(parent, child) {
+  const rel = relative(parent, child);
+  return rel === "" || !rel.startsWith("..") && !isAbsolute(rel);
 }
 function explicitInstructionPaths(paths, directory2, environment = {}) {
   const env = environment.env ?? process.env;
@@ -23736,6 +23936,10 @@ async function reviewAndReply(context3, client, config, decider, request3, paren
     writeDecision(config, request3, startedAt, decision, source, "manual");
     return;
   }
+  if ((decision.kind === "allow" || decision.kind === "allow_session") && config.mode === "escalate-only") {
+    writeDecision(config, request3, startedAt, decision, source, "manual");
+    return;
+  }
   const pending = await isRequestPending(context3, request3);
   if (!pending || parentSignal.aborted)
     return;
@@ -23878,10 +24082,14 @@ async function withInstructions(context3, config, request3, input) {
   if (config.instructions === false)
     return input;
   const directory2 = input.context.directory;
-  const paths = config.instructions === true ? directory2 ? await discoverInstructionPaths({
+  const environment = config.globalConfigDir ? { globalConfigDir: config.globalConfigDir } : {};
+  const paths = config.instructions === true ? directory2 ? context3.instructionLayout === "v2" ? await discoverInstructionPathsV2({
+    directory: directory2,
+    ...context3.location?.project?.directory ? { projectRoot: context3.location.project.directory } : {}
+  }, environment) : await discoverInstructionPaths({
     directory: directory2,
     ...context3.location?.worktree ? { worktree: context3.location.worktree } : {}
-  }) : [] : explicitInstructionPaths(config.instructions, directory2);
+  }, environment) : [] : explicitInstructionPaths(config.instructions, directory2);
   const files = await readInstructionFiles(paths, config.instructions === true ? undefined : (path) => {
     writeDiagnostic(config.diagnosticsPath, {
       timestamp: new Date().toISOString(),
@@ -24314,7 +24522,7 @@ var v2Plugin = exports_plugin.define({
         agent.description = REVIEWER_DESCRIPTION;
         agent.mode = "subagent";
         agent.hidden = true;
-        agent.steps = 1;
+        agent.steps = 2;
         agent.permissions = [{ action: "*", resource: "*", effect: "deny" }];
       });
     });
@@ -24322,11 +24530,22 @@ var v2Plugin = exports_plugin.define({
       return;
     if (context3.location?.directory === REVIEWER_DIRECTORY)
       return;
-    if (!supportsServerV2Review(context3))
+    const capOutput = await installReviewerOutputCap(context3, config.maxOutputTokens);
+    let cleanup;
+    if (supportsEvaluateReview(context3)) {
+      cleanup = await installServerEvaluateReviewer(context3, config);
+    } else if (supportsServerV2Review(context3)) {
+      cleanup = installServerV2Reviewer(context3, config.diagnosticsPath);
+    }
+    if (!cleanup) {
+      capOutput?.();
       return;
-    const cleanup = installServerV2Reviewer(context3, config.diagnosticsPath);
-    if (!cleanup)
-      return;
+    }
+    const stopReviewer = cleanup;
+    cleanup = () => {
+      stopReviewer();
+      capOutput?.();
+    };
     try {
       await context3.agent.transform((draft) => {
         draft.update(REVIEWER_AGENT_ID, (agent) => {
@@ -24340,16 +24559,45 @@ var v2Plugin = exports_plugin.define({
     return cleanup;
   }
 });
+function supportsEvaluateReview(context3) {
+  const value3 = context3;
+  return typeof value3?.permission?.hook === "function" && typeof value3?.session?.get === "function" && typeof value3?.session?.context === "function" && typeof value3?.session?.create === "function" && typeof value3?.session?.generate === "function" && typeof value3?.session?.remove === "function";
+}
+async function installServerEvaluateReviewer(context3, config) {
+  const runtime = createServerRuntime(context3, config.diagnosticsPath);
+  const decider = createDecider(runtime.context, config, new OpenCodeClientAdapter(context3));
+  writeDiagnostic(config.diagnosticsPath, { timestamp: new Date().toISOString(), event: "plugin_started" });
+  const registration = await installEvaluateHook(context3.permission, decider, config);
+  return () => {
+    disposeRegistration(registration);
+    decider.dispose();
+    runtime.clear();
+  };
+}
+async function installReviewerOutputCap(context3, cap) {
+  if (cap === undefined || typeof context3?.session?.hook !== "function")
+    return;
+  const registration = await context3.session.hook("generate", (event) => {
+    if (event.agent !== REVIEWER_AGENT_ID || !event.options)
+      return;
+    const current = event.options.maxTokens;
+    event.options.maxTokens = typeof current === "number" ? Math.min(current, cap) : cap;
+  });
+  return () => void disposeRegistration(registration);
+}
+async function disposeRegistration(registration) {
+  if (isRecord5(registration) && typeof registration.dispose === "function")
+    await registration.dispose();
+}
 function supportsServerV2Review(context3) {
   const value3 = context3;
   return typeof value3?.event?.subscribe === "function" && typeof value3?.permission?.list === "function" && typeof value3?.permission?.reply === "function" && typeof value3?.session?.get === "function" && typeof value3?.session?.context === "function" && typeof value3?.session?.create === "function" && typeof value3?.session?.generate === "function" && typeof value3?.session?.remove === "function";
 }
-function installServerV2Reviewer(context3, diagnosticsPath2) {
+function createServerRuntime(context3, diagnosticsPath2) {
   const listeners = new Map;
   const sessions = new Map;
   const messages = new Map;
   const permissions = new Map;
-  const abortController = new AbortController;
   const getSession = async (sessionID) => {
     const cached3 = sessions.get(sessionID);
     if (cached3)
@@ -24385,6 +24633,7 @@ function installServerV2Reviewer(context3, diagnosticsPath2) {
     options: context3.options,
     client: context3,
     location: context3.location,
+    instructionLayout: "v2",
     data: {
       on(type, handler) {
         const set2 = listeners.get(type) ?? new Set;
@@ -24460,7 +24709,23 @@ function installServerV2Reviewer(context3, diagnosticsPath2) {
       })();
     }
   };
-  const stopReviewer = installReviewer(runtimeContext, { protocols: ["v2"] });
+  return {
+    context: runtimeContext,
+    listeners,
+    getSession,
+    clear() {
+      listeners.clear();
+      sessions.clear();
+      messages.clear();
+      permissions.clear();
+    }
+  };
+}
+function installServerV2Reviewer(context3, diagnosticsPath2) {
+  const runtime = createServerRuntime(context3, diagnosticsPath2);
+  const { listeners, getSession } = runtime;
+  const abortController = new AbortController;
+  const stopReviewer = installReviewer(runtime.context, { protocols: ["v2"] });
   const stream = context3.event.subscribe({
     types: ["permission.asked", "permission.replied"],
     signal: abortController.signal
@@ -24489,10 +24754,7 @@ function installServerV2Reviewer(context3, diagnosticsPath2) {
   return () => {
     abortController.abort("plugin disposed");
     stopReviewer();
-    listeners.clear();
-    sessions.clear();
-    messages.clear();
-    permissions.clear();
+    runtime.clear();
   };
 }
 function setBounded(map10, key, value3, limit) {

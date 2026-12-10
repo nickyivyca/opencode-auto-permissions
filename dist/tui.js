@@ -520,8 +520,30 @@ function parseConfig(options) {
     usagePath: parseUsagePath(options.usage),
     instructions: parseInstructions(options.instructions),
     instructionsMaxChars: boundedInteger(options.instructionsMaxChars, DEFAULT_INSTRUCTIONS_MAX_CHARS, 1000, 500000, "instructionsMaxChars"),
-    maxOutputTokens: options.maxOutputTokens === undefined ? undefined : boundedInteger(options.maxOutputTokens, 0, 64, 1e6, "maxOutputTokens")
+    maxOutputTokens: options.maxOutputTokens === undefined ? undefined : boundedInteger(options.maxOutputTokens, 0, 64, 1e6, "maxOutputTokens"),
+    mode: parseMode(options.mode),
+    reviewAllowed: parseBoolean(options.reviewAllowed, "reviewAllowed"),
+    globalConfigDir: parseOptionalPath(options.globalConfigDir, "globalConfigDir")
   };
+}
+function parseMode(value) {
+  if (value === undefined)
+    return "escalate-only";
+  if (value === "escalate-only" || value === "may-allow")
+    return value;
+  throw new Error('Auto Permissions mode must be "escalate-only" or "may-allow"');
+}
+function parseBoolean(value, name) {
+  if (value === undefined || typeof value === "boolean")
+    return value === true;
+  throw new Error(`Auto Permissions ${name} must be true or false`);
+}
+function parseOptionalPath(value, name) {
+  if (value === undefined)
+    return;
+  if (typeof value === "string" && value.trim())
+    return value.trim();
+  throw new Error(`Auto Permissions ${name} must be a non-empty path`);
 }
 function parseModel(value, variant) {
   if (value === undefined)
@@ -942,14 +964,14 @@ function isRecord2(value) {
 // src/instructions.ts
 import { readFile as readFile2, stat } from "fs/promises";
 import { homedir as osHomedir } from "os";
-import { dirname as dirname3, isAbsolute, join as join4, resolve } from "path";
+import { dirname as dirname3, isAbsolute, join as join4, relative, resolve } from "path";
 var OPENING_TAG = "<instruction_file";
 var CLOSING_TAG = "</instruction_file>";
 async function discoverInstructionPaths(location, environment = {}) {
   const env = environment.env ?? process.env;
   const home = environment.homedir ?? osHomedir();
   const disableClaudeCode = effectBoolean(env.OPENCODE_DISABLE_CLAUDE_CODE) || effectBoolean(env.OPENCODE_DISABLE_CLAUDE_CODE_PROMPT);
-  const configDirectory = env.OPENCODE_CONFIG_DIR ?? join4(env.XDG_CONFIG_HOME || join4(home, ".config"), "opencode");
+  const configDirectory = globalConfigDirectory(env, home, environment.globalConfigDir);
   const paths = new Set;
   const globalFiles = [
     join4(configDirectory, "AGENTS.md"),
@@ -973,6 +995,58 @@ async function discoverInstructionPaths(location, environment = {}) {
     }
   }
   return [...paths];
+}
+async function discoverInstructionPathsV2(location, environment = {}) {
+  const env = environment.env ?? process.env;
+  const home = environment.homedir ?? env.OPENCODE_TEST_HOME ?? osHomedir();
+  const claude = !(truthy(env.OPENCODE_DISABLE_CLAUDE_CODE) || truthy(env.OPENCODE_DISABLE_CLAUDE_CODE_PROMPT));
+  const project = !truthy(env.OPENCODE_CONFIG_PROJECT_DISABLE ?? env.OPENCODE_DISABLE_PROJECT_CONFIG);
+  const configDirectory = globalConfigDirectory(env, home, environment.globalConfigDir);
+  const paths = new Set;
+  const globalFiles = [join4(configDirectory, "AGENTS.md"), ...claude ? [join4(home, ".claude", "CLAUDE.md")] : []];
+  for (const file of globalFiles) {
+    if (await exists(file)) {
+      paths.add(resolve(file));
+      break;
+    }
+  }
+  const start = resolve(location.directory);
+  const root = location.projectRoot ? resolve(location.projectRoot) : undefined;
+  if (project && (root === undefined || containsDirectory(root, start))) {
+    const stop = containsDirectory(resolve(home), start) ? resolve(home) : root;
+    const names = claude ? ["AGENTS.md", "CLAUDE.md"] : ["AGENTS.md"];
+    for (const directory2 of ancestors(start, stop)) {
+      for (const name of names) {
+        const file = join4(directory2, name);
+        if (await exists(file)) {
+          paths.add(resolve(file));
+          break;
+        }
+      }
+    }
+  }
+  return [...paths];
+}
+function globalConfigDirectory(env, home, override) {
+  return override ?? env.OPENCODE_CONFIG_DIR ?? join4(env.XDG_CONFIG_HOME || join4(home, ".config"), "opencode");
+}
+function ancestors(start, stop) {
+  const dirs = [];
+  let current = start;
+  while (true) {
+    dirs.push(current);
+    if (stop !== undefined && current === stop)
+      break;
+    const parent = dirname3(current);
+    if (parent === current)
+      break;
+    current = parent;
+  }
+  return dirs;
+}
+function containsDirectory(parent, child) {
+  const rel = relative(parent, child);
+  return rel === "" || !rel.startsWith("..") && !isAbsolute(rel);
 }
 function explicitInstructionPaths(paths, directory2, environment = {}) {
   const env = environment.env ?? process.env;
@@ -1306,6 +1380,10 @@ async function reviewAndReply(context, client, config, decider, request, parentS
     writeDecision(config, request, startedAt, decision, source, "manual");
     return;
   }
+  if ((decision.kind === "allow" || decision.kind === "allow_session") && config.mode === "escalate-only") {
+    writeDecision(config, request, startedAt, decision, source, "manual");
+    return;
+  }
   const pending = await isRequestPending(context, request);
   if (!pending || parentSignal.aborted)
     return;
@@ -1448,10 +1526,14 @@ async function withInstructions(context, config, request, input) {
   if (config.instructions === false)
     return input;
   const directory2 = input.context.directory;
-  const paths = config.instructions === true ? directory2 ? await discoverInstructionPaths({
+  const environment = config.globalConfigDir ? { globalConfigDir: config.globalConfigDir } : {};
+  const paths = config.instructions === true ? directory2 ? context.instructionLayout === "v2" ? await discoverInstructionPathsV2({
+    directory: directory2,
+    ...context.location?.project?.directory ? { projectRoot: context.location.project.directory } : {}
+  }, environment) : await discoverInstructionPaths({
     directory: directory2,
     ...context.location?.worktree ? { worktree: context.location.worktree } : {}
-  }) : [] : explicitInstructionPaths(config.instructions, directory2);
+  }, environment) : [] : explicitInstructionPaths(config.instructions, directory2);
   const files = await readInstructionFiles(paths, config.instructions === true ? undefined : (path) => {
     writeDiagnostic(config.diagnosticsPath, {
       timestamp: new Date().toISOString(),
