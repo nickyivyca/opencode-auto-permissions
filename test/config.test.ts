@@ -18,7 +18,23 @@ describe("parseConfig", () => {
       instructions: false,
       instructionsMaxChars: 64_000,
       maxOutputTokens: undefined,
+      mode: "escalate-only",
+      reviewAllowed: false,
+      globalConfigDir: undefined,
     })
+  })
+
+  test("parses the evaluate mode and rejects anything else", () => {
+    expect(parseConfig({ model: "a/b", mode: "may-allow" }).mode).toBe("may-allow")
+    expect(parseConfig({ model: "a/b", mode: "escalate-only" }).mode).toBe("escalate-only")
+    expect(() => parseConfig({ model: "a/b", mode: "allow" })).toThrow()
+  })
+
+  test("parses reviewAllowed and globalConfigDir", () => {
+    expect(parseConfig({ model: "a/b", reviewAllowed: true }).reviewAllowed).toBeTrue()
+    expect(() => parseConfig({ model: "a/b", reviewAllowed: "yes" })).toThrow()
+    expect(parseConfig({ model: "a/b", globalConfigDir: " /etc/dist " }).globalConfigDir).toBe("/etc/dist")
+    expect(() => parseConfig({ model: "a/b", globalConfigDir: "" })).toThrow()
   })
 
   test("parses the reviewer output-token cap", () => {

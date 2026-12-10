@@ -24,7 +24,8 @@ export interface DiagnosticRecord {
     | "instructions_missing"
   requestID?: string
   sessionID?: string
-  protocol?: PermissionRequest["protocol"]
+  // "v2-evaluate": decided inside OpenCode 2.x's permission evaluate hook, before anyone is asked.
+  protocol?: PermissionRequest["protocol"] | "v2-evaluate"
   action?: string
   resourceCount?: number
   elapsedMs?: number
@@ -52,6 +53,11 @@ export interface DiagnosticRecord {
   instructionChars?: number
   maxChars?: number
   clientCapabilities?: string[]
+  // Evaluate hook: the configured mode and the effect before and after the review.
+  mode?: "escalate-only" | "may-allow"
+  effectBefore?: "allow" | "ask" | "deny"
+  effectAfter?: "allow" | "ask" | "deny"
+  required?: boolean
 }
 
 export function defaultDiagnosticsPath(): string {

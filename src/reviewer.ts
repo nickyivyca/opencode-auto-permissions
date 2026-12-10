@@ -203,6 +203,12 @@ async function reviewAndReply(
     return
   }
 
+  if ((decision.kind === "allow" || decision.kind === "allow_session") && config.mode === "escalate-only") {
+    // escalate-only never approves: the request stays open for the human.
+    writeDecision(config, request, startedAt, decision, source, "manual")
+    return
+  }
+
   const pending = await isRequestPending(context, request)
   if (!pending || parentSignal.aborted) return
 

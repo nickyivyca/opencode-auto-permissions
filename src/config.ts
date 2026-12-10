@@ -26,6 +26,14 @@ export interface Config {
   instructionsMaxChars: number
   // Output-token cap for the reviewer's own requests (both model attempts); unset leaves the model's limit.
   maxOutputTokens: number | undefined
+  // escalate-only: the plugin may only make a request stricter (allow -> ask, ask -> deny) and never
+  // approves one. may-allow: it may also approve an ask.
+  mode: "escalate-only" | "may-allow"
+  // V2 evaluate hook only: also review requests the rules already allow, so they can be escalated.
+  reviewAllowed: boolean
+  // OpenCode's global config directory, for the instruction-file lookup. Undefined = OpenCode's own
+  // default (OPENCODE_CONFIG_DIR, else $XDG_CONFIG_HOME/opencode). A distribution can name its own.
+  globalConfigDir: string | undefined
 }
 
 export function parseConfig(options: Readonly<Record<string, unknown>>): Config {
@@ -63,7 +71,27 @@ export function parseConfig(options: Readonly<Record<string, unknown>>): Config 
       options.maxOutputTokens === undefined
         ? undefined
         : boundedInteger(options.maxOutputTokens, 0, 64, 1_000_000, "maxOutputTokens"),
+    mode: parseMode(options.mode),
+    reviewAllowed: parseBoolean(options.reviewAllowed, "reviewAllowed"),
+    globalConfigDir: parseOptionalPath(options.globalConfigDir, "globalConfigDir"),
   }
+}
+
+function parseMode(value: unknown): Config["mode"] {
+  if (value === undefined) return "escalate-only"
+  if (value === "escalate-only" || value === "may-allow") return value
+  throw new Error('Auto Permissions mode must be "escalate-only" or "may-allow"')
+}
+
+function parseBoolean(value: unknown, name: string): boolean {
+  if (value === undefined || typeof value === "boolean") return value === true
+  throw new Error(`Auto Permissions ${name} must be true or false`)
+}
+
+function parseOptionalPath(value: unknown, name: string): string | undefined {
+  if (value === undefined) return undefined
+  if (typeof value === "string" && value.trim()) return value.trim()
+  throw new Error(`Auto Permissions ${name} must be a non-empty path`)
 }
 
 function parseModel(value: unknown, variant: string | undefined): ReviewModel | undefined {

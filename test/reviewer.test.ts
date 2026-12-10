@@ -13,7 +13,8 @@ function harness(options: Record<string, unknown> = { model: "cloudflare-workers
   const resumptions: Array<{ sessionID: string; reason: string; kind?: string | undefined }> = []
 
   const context: RuntimeContext = {
-    options,
+    // These tests cover approvals, so they run in may-allow unless a test sets the mode.
+    options: { mode: "may-allow", ...options },
     client: {},
     data: {
       on(type, handler) {
@@ -273,6 +274,33 @@ describe("installReviewer", () => {
       { sessionID: "ses_root", requestID: "per_1", reply: "once", protocol: "v2" },
     ])
     expect(app.toasts).toEqual([])
+    dispose()
+  })
+
+  test("escalate-only leaves an approved request open for the human", async () => {
+    const app = harness({ model: "a/b", mode: "escalate-only" })
+    app.client.generate = async () => ({ decision: "allow", reasonCode: "requested_read", reason: "Reads a project file." })
+    app.requests.push(request("pnpm test"), request("cat README.md", "v2", "per_2"))
+    const dispose = installReviewer(app.context, { client: app.client })
+
+    app.emit("permission.v2.asked", app.requests[0])
+    app.emit("permission.v2.asked", app.requests[1])
+    await settle()
+
+    expect(app.replies).toEqual([])
+    dispose()
+  })
+
+  test("escalate-only still rejects a denied request", async () => {
+    const app = harness({ model: "a/b", mode: "escalate-only" })
+    app.client.generate = async () => ({ decision: "deny", reasonCode: "out_of_scope", reason: "Deletes files outside the task." })
+    app.requests.push(toolRequest("read", "src/index.ts"))
+    const dispose = installReviewer(app.context, { client: app.client })
+
+    app.emit("permission.v2.asked", app.requests[0])
+    await settle()
+
+    expect(app.replies.map((reply) => reply.reply)).toEqual(["reject"])
     dispose()
   })
 

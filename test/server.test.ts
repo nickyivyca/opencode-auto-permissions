@@ -410,7 +410,7 @@ describe("server plugin", () => {
     let subscriptionSignal: AbortSignal | undefined
 
     const context: any = {
-      options: { model: "google-antigravity/gemini-3.8-flash", variant: "low" },
+      options: { model: "google-antigravity/gemini-3.8-flash", variant: "low", mode: "may-allow" },
       location: { directory: "/repo-a" },
       agent: {
         transform: async (fn: (draft: any) => void) => {
