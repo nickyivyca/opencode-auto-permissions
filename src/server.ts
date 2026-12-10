@@ -3,8 +3,9 @@ import { REVIEWER_AGENT_ID, reviewerSystemPrompt, SERVER_REVIEW_MARKER } from ".
 import { parseConfig } from "./config.ts"
 import { denialContinuation, sameLocation, SERVER_PLUGIN_ID } from "./context.ts"
 import { describeError, writeDiagnostic } from "./diagnostics.ts"
-import { REVIEWER_DIRECTORY } from "./opencode-client.ts"
-import { installReviewer } from "./reviewer.ts"
+import { installEvaluateHook, type PermissionHookDomain } from "./evaluate.ts"
+import { OpenCodeClientAdapter, REVIEWER_DIRECTORY } from "./opencode-client.ts"
+import { createDecider, installReviewer } from "./reviewer.ts"
 import { createStableRuntime, protocolForVersion } from "./stable.ts"
 import type { PermissionRequest, RuntimeContext } from "./types.ts"
 
@@ -25,15 +26,30 @@ const v2Plugin = V2Plugin.define({
         agent.description = REVIEWER_DESCRIPTION
         agent.mode = "subagent"
         agent.hidden = true
-        agent.steps = 1
+        // Two, as on the 1.x path (see legacyPlugin). The 2.x reviewer runs through session.generate,
+        // which has no step loop, so this only matters if a runtime routes it through the agent loop.
+        agent.steps = 2
         agent.permissions = [{ action: "*", resource: "*", effect: "deny" }]
       })
     })
     if (config.runtime === "stable") return
     if (context.location?.directory === REVIEWER_DIRECTORY) return
-    if (!supportsServerV2Review(context)) return
-    const cleanup = installServerV2Reviewer(context, config.diagnosticsPath)
-    if (!cleanup) return
+    const capOutput = await installReviewerOutputCap(context, config.maxOutputTokens)
+    let cleanup: (() => void) | undefined
+    if (supportsEvaluateReview(context)) {
+      cleanup = await installServerEvaluateReviewer(context, config)
+    } else if (supportsServerV2Review(context)) {
+      cleanup = installServerV2Reviewer(context, config.diagnosticsPath)
+    }
+    if (!cleanup) {
+      capOutput?.()
+      return
+    }
+    const stopReviewer = cleanup
+    cleanup = () => {
+      stopReviewer()
+      capOutput?.()
+    }
     try {
       // Advertise that this location has an active server reviewer. The TUI
       // fallback checks this marker instead of assuming plugin presence means
@@ -51,6 +67,55 @@ const v2Plugin = V2Plugin.define({
   },
 })
 
+/**
+ * OpenCode 2.x evaluates each permission through `ctx.permission.hook("evaluate")`
+ * before anyone is asked. Reviewing there settles the request in every client
+ * (TUI, web, desktop, `run`) without a reply race: `run` and other unattended
+ * sessions reject a pending ask at once, so an event-driven reply arrives too late.
+ */
+function supportsEvaluateReview(context: unknown): boolean {
+  const value = context as Record<string, any>
+  return (
+    typeof value?.permission?.hook === "function" &&
+    typeof value?.session?.get === "function" &&
+    typeof value?.session?.context === "function" &&
+    typeof value?.session?.create === "function" &&
+    typeof value?.session?.generate === "function" &&
+    typeof value?.session?.remove === "function"
+  )
+}
+
+async function installServerEvaluateReviewer(context: any, config: ReturnType<typeof parseConfig>): Promise<() => void> {
+  const runtime = createServerRuntime(context, config.diagnosticsPath)
+  const decider = createDecider(runtime.context, config, new OpenCodeClientAdapter(context))
+  writeDiagnostic(config.diagnosticsPath, { timestamp: new Date().toISOString(), event: "plugin_started" })
+  const registration = await installEvaluateHook(context.permission as PermissionHookDomain, decider, config)
+  return () => {
+    void disposeRegistration(registration)
+    decider.dispose()
+    runtime.clear()
+  }
+}
+
+/**
+ * Applies maxOutputTokens to the reviewer's own 2.x requests. The reviewer runs
+ * through session.generate under its own agent, so the cap reaches both model
+ * attempts and no other agent.
+ */
+async function installReviewerOutputCap(context: any, cap: number | undefined): Promise<(() => void) | undefined> {
+  if (cap === undefined || typeof context?.session?.hook !== "function") return undefined
+  const registration = await context.session.hook("generate", (event: { agent?: string; options?: Record<string, unknown> }) => {
+    if (event.agent !== REVIEWER_AGENT_ID || !event.options) return
+    const current = event.options.maxTokens
+    event.options.maxTokens = typeof current === "number" ? Math.min(current, cap) : cap
+  })
+  return () => void disposeRegistration(registration)
+}
+
+async function disposeRegistration(registration: unknown): Promise<void> {
+  if (isRecord(registration) && typeof registration.dispose === "function") await registration.dispose()
+}
+
 function supportsServerV2Review(context: unknown): boolean {
   const value = context as Record<string, any>
   return (
@@ -65,12 +130,12 @@ function supportsServerV2Review(context: unknown): boolean {
   )
 }
 
-function installServerV2Reviewer(context: any, diagnosticsPath: string | undefined): () => void {
+/** The plugin's runtime view of a 2.x server: bounded session, message and permission caches. */
+function createServerRuntime(context: any, diagnosticsPath: string | undefined) {
   const listeners = new Map<string, Set<(event: unknown) => void>>()
   const sessions = new Map<string, { id: string; parentID?: string; location?: { directory?: string; workspaceID?: string } }>()
   const messages = new Map<string, unknown[]>()
   const permissions = new Map<string, PermissionRequest[]>()
-  const abortController = new AbortController()
 
   const getSession = async (sessionID: string) => {
     const cached = sessions.get(sessionID)
@@ -181,7 +246,24 @@ function installServerV2Reviewer(context: any, diagnosticsPath: string | undefin
     },
   }
 
-  const stopReviewer = installReviewer(runtimeContext, { protocols: ["v2"] })
+  return {
+    context: runtimeContext,
+    listeners,
+    getSession,
+    clear() {
+      listeners.clear()
+      sessions.clear()
+      messages.clear()
+      permissions.clear()
+    },
+  }
+}
+
+function installServerV2Reviewer(context: any, diagnosticsPath: string | undefined): () => void {
+  const runtime = createServerRuntime(context, diagnosticsPath)
+  const { listeners, getSession } = runtime
+  const abortController = new AbortController()
+  const stopReviewer = installReviewer(runtime.context, { protocols: ["v2"] })
   const stream = context.event.subscribe({
     types: ["permission.asked", "permission.replied"],
     signal: abortController.signal,
@@ -210,10 +292,7 @@ function installServerV2Reviewer(context: any, diagnosticsPath: string | undefin
   return () => {
     abortController.abort("plugin disposed")
     stopReviewer()
-    listeners.clear()
-    sessions.clear()
-    messages.clear()
-    permissions.clear()
+    runtime.clear()
   }
 }
 

@@ -1,6 +1,6 @@
 import { describe, expect, test } from "bun:test"
 import server from "../src/server.ts"
-import { REVIEWER_SYSTEM_PROMPT, reviewerSystemPrompt, SERVER_REVIEW_MARKER } from "../src/agent.ts"
+import { REVIEWER_AGENT_ID, REVIEWER_SYSTEM_PROMPT, reviewerSystemPrompt, SERVER_REVIEW_MARKER } from "../src/agent.ts"
 import { REVIEWER_DIRECTORY } from "../src/opencode-client.ts"
 
 function pluginInput() {
@@ -513,5 +513,109 @@ describe("server plugin", () => {
     expect(transformed).toBeTrue()
     expect(subscribed).toBeFalse()
     expect(cleanup).toBeUndefined()
+  })
+  function evaluateContext(options: Record<string, unknown>, generateText = '{"decision":"allow","reasonCode":"ok","reason":"Allowed."}') {
+    const hooks = new Map<string, (event: any) => Promise<void> | void>()
+    const sessionHooks = new Map<string, (event: any) => Promise<void> | void>()
+    let subscribed = false
+    const disposed: string[] = []
+    const context: any = {
+      options,
+      location: { directory: "/repo-a" },
+      agent: {
+        transform: async (fn: (draft: any) => void) => {
+          fn({ update: () => {} })
+        },
+        list: async () => [],
+      },
+      skill: { list: async () => [] },
+      event: {
+        subscribe() {
+          subscribed = true
+          return { [Symbol.asyncIterator]: () => ({ async next() { return { done: true, value: undefined } } }) }
+        },
+      },
+      permission: {
+        list: async () => [],
+        reply: async () => {},
+        hook: async (name: string, fn: (event: any) => Promise<void> | void) => {
+          hooks.set(name, fn)
+          return { dispose: async () => void disposed.push(`permission.${name}`) }
+        },
+      },
+      session: {
+        get: async () => ({ id: "ses_root", location: { directory: "/repo-a" } }),
+        context: async () => [{ id: "msg_1", type: "user", text: "Delete junk.txt." }],
+        create: async () => ({ id: "ses_review" }),
+        generate: async () => ({ text: generateText }),
+        remove: async () => {},
+        interrupt: async () => {},
+        prompt: async () => {},
+        hook: async (name: string, fn: (event: any) => Promise<void> | void) => {
+          sessionHooks.set(name, fn)
+          return { dispose: async () => void disposed.push(`session.${name}`) }
+        },
+      },
+    }
+    return { context, hooks, sessionHooks, disposed, subscribed: () => subscribed }
+  }
+
+  test("reviews through the V2 evaluate hook when the runtime offers it, without subscribing to events", async () => {
+    const app = evaluateContext({ model: "a/b", mode: "may-allow" })
+    const cleanup = await server.setup(app.context)
+    try {
+      expect(app.subscribed()).toBeFalse()
+      const evaluate = app.hooks.get("evaluate")!
+      const event = { sessionID: "ses_root", agent: "build", action: "shell", resources: ["rm junk.txt"], effect: "ask" }
+      await evaluate(event)
+      expect(event.effect).toBe("allow")
+    } finally {
+      await cleanup?.()
+    }
+    expect(app.disposed).toContain("permission.evaluate")
+  })
+
+  test("escalate-only through the evaluate hook keeps the ask and still denies", async () => {
+    const allow = evaluateContext({ model: "a/b" })
+    const cleanupAllow = await server.setup(allow.context)
+    const kept = { sessionID: "ses_root", agent: "build", action: "shell", resources: ["rm junk.txt"], effect: "ask" }
+    await allow.hooks.get("evaluate")!(kept)
+    expect(kept.effect).toBe("ask")
+    await cleanupAllow?.()
+
+    const deny = evaluateContext({ model: "a/b" }, '{"decision":"deny","reasonCode":"no","reason":"Not requested."}')
+    const cleanupDeny = await server.setup(deny.context)
+    const denied: Record<string, unknown> = { sessionID: "ses_root", agent: "build", action: "shell", resources: ["rm -rf src"], effect: "ask" }
+    await deny.hooks.get("evaluate")!(denied)
+    expect(denied.effect).toBe("deny")
+    expect(String(denied.message)).toContain("Not requested.")
+    await cleanupDeny?.()
+  })
+
+  test("caps the reviewer's 2.x output tokens and no other agent's", async () => {
+    const app = evaluateContext({ model: "a/b", maxOutputTokens: 2048 })
+    const cleanup = await server.setup(app.context)
+    try {
+      const generate = app.sessionHooks.get("generate")!
+      const reviewer = { agent: REVIEWER_AGENT_ID, options: { maxTokens: 32_000 } as Record<string, unknown> }
+      const unset = { agent: REVIEWER_AGENT_ID, options: {} as Record<string, unknown> }
+      const other = { agent: "build", options: { maxTokens: 32_000 } as Record<string, unknown> }
+      await generate(reviewer)
+      await generate(unset)
+      await generate(other)
+      expect(reviewer.options.maxTokens).toBe(2048)
+      expect(unset.options.maxTokens).toBe(2048)
+      expect(other.options.maxTokens).toBe(32_000)
+    } finally {
+      await cleanup?.()
+    }
+    expect(app.disposed).toContain("session.generate")
+  })
+
+  test("registers no output cap when maxOutputTokens is unset", async () => {
+    const app = evaluateContext({ model: "a/b" })
+    const cleanup = await server.setup(app.context)
+    expect(app.sessionHooks.has("generate")).toBeFalse()
+    await cleanup?.()
   })
 })
