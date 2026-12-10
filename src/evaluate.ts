@@ -66,6 +66,7 @@ export function evaluationRequest(event: PermissionEvaluation): PermissionReques
       action: event.action,
       resources: [...event.resources],
       save: [],
+      ...(event.metadata ? { metadata: event.metadata } : {}),
       ...(event.source ? { source: event.source } : {}),
     },
   })

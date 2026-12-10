@@ -92,6 +92,14 @@ describe("shouldReview", () => {
     })
     expect(request?.id).toStartWith("eval_")
   })
+
+  test("carries a plugin's metadata.review as toolConditions, trimmed", () => {
+    const request = evaluationRequest({ ...evaluation(), action: "self_compact", metadata: { review: "  1. Keep the task.  " } })
+    expect(request?.toolConditions).toBe("1. Keep the task.")
+    expect(evaluationRequest({ ...evaluation(), metadata: { review: 42 } })?.toolConditions).toBeUndefined()
+    expect(evaluationRequest({ ...evaluation(), metadata: { review: "   " } })?.toolConditions).toBeUndefined()
+    expect(evaluationRequest(evaluation())?.toolConditions).toBeUndefined()
+  })
 })
 
 function hookHarness(decide: Decider["decide"]) {

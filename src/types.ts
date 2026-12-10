@@ -18,6 +18,9 @@ export interface PermissionRequest {
   resources: string[]
   always: string[]
   source?: { type: "tool"; messageID: string; callID: string }
+  // Review conditions a plugin attached to its own permission request
+  // (metadata.review). Set by plugin code from its configuration, never by the agent.
+  toolConditions?: string
   protocol: PermissionProtocol
 }
 
@@ -45,6 +48,8 @@ export interface ReviewInput {
     sessionPatterns: string[]
     toolInput?: unknown
   }
+  // See PermissionRequest.toolConditions. Rendered as its own prompt section.
+  toolConditions?: string
   context: {
     rootSessionID: string
     directory?: string

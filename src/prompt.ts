@@ -10,6 +10,9 @@ export function buildReviewPrompt(input: ReviewInput): string {
     ...(instructions ? [`Instruction files, global first, then project files nearest first:\n${instructions}`] : []),
     `Session (JSON):\n${JSON.stringify({ ...(directory ? { directory } : {}), ...(model ? { model } : {}) })}`,
     `Recent user-role messages with their source, oldest first (JSON):\n${JSON.stringify(userMessages)}`,
+    ...(input.toolConditions
+      ? [`Review conditions for this action, from the configuration of the plugin that owns the tool:\n${input.toolConditions}`]
+      : []),
     `Permission request (JSON):\n${JSON.stringify(input.request)}`,
   ].join("\n\n")
 }

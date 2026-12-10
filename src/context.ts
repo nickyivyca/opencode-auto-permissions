@@ -30,6 +30,16 @@ export function sameLocation(
   return left.directory === right.directory && (left.workspaceID ?? undefined) === (right.workspaceID ?? undefined)
 }
 
+const MAX_TOOL_CONDITIONS = 8000
+
+/** metadata.review, when a plugin set one: trimmed and capped. */
+export function toolConditions(metadata: unknown): string | undefined {
+  if (!isRecord(metadata) || typeof metadata.review !== "string") return undefined
+  const text = metadata.review.trim()
+  if (!text) return undefined
+  return text.length > MAX_TOOL_CONDITIONS ? `${text.slice(0, MAX_TOOL_CONDITIONS)}\n[truncated]` : text
+}
+
 export function normalizeAskedEvent(event: unknown): PermissionRequest | null {
   if (!isRecord(event)) return null
   const data = payload(event)
@@ -47,6 +57,7 @@ export function normalizeAskedEvent(event: unknown): PermissionRequest | null {
       // older betas and stable events still use "always".
       always: stringArray(data.always ?? data.save),
       ...(normalizeTool(data.source) ? { source: normalizeTool(data.source)! } : {}),
+      ...(toolConditions(data.metadata) ? { toolConditions: toolConditions(data.metadata)! } : {}),
       protocol: "v2",
     }
   }
@@ -113,6 +124,7 @@ export async function collectReviewInput(
         ? { toolInput: findToolInput(context, request.sessionID, request.source.messageID, request.source.callID) }
         : {}),
     },
+    ...(request.toolConditions ? { toolConditions: request.toolConditions } : {}),
     context: {
       rootSessionID,
       ...(currentDirectory ? { directory: currentDirectory } : {}),

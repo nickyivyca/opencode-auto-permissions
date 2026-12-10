@@ -24,6 +24,15 @@ function input(overrides: { rootSessionID?: string; command?: string; userMessag
 }
 
 describe("buildReviewPrompt", () => {
+  test("renders tool review conditions as their own section, just before the request", () => {
+    const prompt = buildReviewPrompt({ ...input(), toolConditions: "1. The resume only restates an assigned step." })
+    const conditions = prompt.indexOf("Review conditions for this action")
+    expect(conditions).toBeGreaterThan(prompt.indexOf("Recent user-role messages"))
+    expect(conditions).toBeLessThan(prompt.indexOf("Permission request (JSON)"))
+    expect(prompt).toContain("1. The resume only restates an assigned step.")
+    expect(buildReviewPrompt(input())).not.toContain("Review conditions for this action")
+  })
+
   test("orders the sections from most to least stable and ends with the request", () => {
     const prompt = buildReviewPrompt(input())
     const sections = [
