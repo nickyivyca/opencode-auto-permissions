@@ -168,6 +168,7 @@ function createServerRuntime(context: any, diagnosticsPath: string | undefined) 
     options: context.options,
     client: context,
     location: context.location,
+    instructionLayout: "v2",
     data: {
       on(type, handler) {
         const set = listeners.get(type) ?? new Set<(event: unknown) => void>()

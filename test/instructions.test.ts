@@ -4,6 +4,7 @@ import { tmpdir } from "node:os"
 import { join } from "node:path"
 import {
   discoverInstructionPaths,
+  discoverInstructionPathsV2,
   explicitInstructionPaths,
   readInstructionFiles,
   renderInstructions,
@@ -97,6 +98,80 @@ describe("discoverInstructionPaths", () => {
       { directory: join(base, "repo"), worktree: join(base, "repo") },
       { env: { ...env, OPENCODE_CONFIG_DIR: join(base, "custom") }, homedir: home },
     )).toEqual([join(base, "custom", "AGENTS.md")])
+  })
+})
+
+describe("discoverInstructionPathsV2", () => {
+  test("picks per directory: a root AGENTS.md no longer hides a nested CLAUDE.md", async () => {
+    await file(join(base, "repo", "AGENTS.md"))
+    await file(join(base, "repo", "sub", "CLAUDE.md"))
+    const location = { directory: join(base, "repo", "sub"), projectRoot: join(base, "repo") }
+    expect(await discoverInstructionPathsV2(location, { env, homedir: home })).toEqual([
+      join(base, "repo", "sub", "CLAUDE.md"),
+      join(base, "repo", "AGENTS.md"),
+    ])
+  })
+
+  test("prefers AGENTS.md over CLAUDE.md in the same directory and ignores CONTEXT.md", async () => {
+    await file(join(base, "repo", "AGENTS.md"))
+    await file(join(base, "repo", "CLAUDE.md"))
+    await file(join(base, "repo", "sub", "CONTEXT.md"))
+    const location = { directory: join(base, "repo", "sub"), projectRoot: join(base, "repo") }
+    expect(await discoverInstructionPathsV2(location, { env, homedir: home })).toEqual([join(base, "repo", "AGENTS.md")])
+  })
+
+  test("outside home the walk stops at the project root", async () => {
+    await file(join(base, "AGENTS.md"))
+    await file(join(base, "repo", "AGENTS.md"))
+    const location = { directory: join(base, "repo", "sub"), projectRoot: join(base, "repo") }
+    expect(await discoverInstructionPathsV2(location, { env, homedir: home })).toEqual([join(base, "repo", "AGENTS.md")])
+  })
+
+  test("inside home the walk runs up to home, past the project root", async () => {
+    const project = join(home, "work", "repo")
+    await file(join(home, "AGENTS.md"))
+    await file(join(home, "work", "AGENTS.md"))
+    await file(join(project, "AGENTS.md"))
+    expect(await discoverInstructionPathsV2({ directory: project, projectRoot: project }, { env, homedir: home })).toEqual([
+      join(project, "AGENTS.md"),
+      join(home, "work", "AGENTS.md"),
+      join(home, "AGENTS.md"),
+    ])
+  })
+
+  test("global AGENTS.md first, else ~/.claude/CLAUDE.md, and the Claude flags turn CLAUDE.md off", async () => {
+    await file(join(home, ".claude", "CLAUDE.md"))
+    await file(join(base, "repo", "CLAUDE.md"))
+    const location = { directory: join(base, "repo"), projectRoot: join(base, "repo") }
+    expect(await discoverInstructionPathsV2(location, { env, homedir: home })).toEqual([
+      join(home, ".claude", "CLAUDE.md"),
+      join(base, "repo", "CLAUDE.md"),
+    ])
+    expect(await discoverInstructionPathsV2(location, { env: { ...env, OPENCODE_DISABLE_CLAUDE_CODE_PROMPT: "1" }, homedir: home })).toEqual([])
+    await file(join(home, ".config", "opencode", "AGENTS.md"))
+    expect(await discoverInstructionPathsV2(location, { env, homedir: home })).toEqual([
+      join(home, ".config", "opencode", "AGENTS.md"),
+      join(base, "repo", "CLAUDE.md"),
+    ])
+  })
+
+  test("a distribution's global config directory replaces OpenCode's", async () => {
+    const dist = join(base, "dist-config")
+    await file(join(dist, "AGENTS.md"))
+    await file(join(home, ".config", "opencode", "AGENTS.md"))
+    const location = { directory: join(base, "repo"), projectRoot: join(base, "repo") }
+    expect(await discoverInstructionPathsV2(location, { env, homedir: home, globalConfigDir: dist })).toEqual([
+      join(dist, "AGENTS.md"),
+    ])
+    expect(await discoverInstructionPaths({ directory: join(base, "repo"), worktree: join(base, "repo") }, { env, homedir: home, globalConfigDir: dist })).toEqual([
+      join(dist, "AGENTS.md"),
+    ])
+  })
+
+  test("project discovery can be disabled", async () => {
+    await file(join(base, "repo", "AGENTS.md"))
+    const location = { directory: join(base, "repo"), projectRoot: join(base, "repo") }
+    expect(await discoverInstructionPathsV2(location, { env: { ...env, OPENCODE_DISABLE_PROJECT_CONFIG: "true" }, homedir: home })).toEqual([])
   })
 })
 

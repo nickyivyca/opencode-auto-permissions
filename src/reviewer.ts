@@ -8,6 +8,7 @@ import {
 } from "./context.ts"
 import {
   discoverInstructionPaths,
+  discoverInstructionPathsV2,
   explicitInstructionPaths,
   readInstructionFiles,
   renderInstructions,
@@ -410,12 +411,18 @@ async function withInstructions(
 ): Promise<ReviewInput> {
   if (config.instructions === false) return input
   const directory = input.context.directory
+  const environment = config.globalConfigDir ? { globalConfigDir: config.globalConfigDir } : {}
   const paths = config.instructions === true
     ? directory
-      ? await discoverInstructionPaths({
-          directory,
-          ...(context.location?.worktree ? { worktree: context.location.worktree } : {}),
-        })
+      ? context.instructionLayout === "v2"
+        ? await discoverInstructionPathsV2({
+            directory,
+            ...(context.location?.project?.directory ? { projectRoot: context.location.project.directory } : {}),
+          }, environment)
+        : await discoverInstructionPaths({
+            directory,
+            ...(context.location?.worktree ? { worktree: context.location.worktree } : {}),
+          }, environment)
       : []
     : explicitInstructionPaths(config.instructions, directory)
   // Diagnostics never record paths, so a missing file is identified by its

@@ -1,6 +1,6 @@
 import { readFile, stat } from "node:fs/promises"
 import { homedir as osHomedir } from "node:os"
-import { dirname, isAbsolute, join, resolve } from "node:path"
+import { dirname, isAbsolute, join, relative, resolve } from "node:path"
 
 export interface InstructionFile {
   path: string
@@ -17,6 +17,15 @@ export interface InstructionLocation {
 export interface InstructionEnvironment {
   env?: Readonly<Record<string, string | undefined>>
   homedir?: string
+  // A distribution's own global config directory, from the plugin options. Overrides OpenCode's
+  // default (OPENCODE_CONFIG_DIR, else $XDG_CONFIG_HOME/opencode).
+  globalConfigDir?: string
+}
+
+export interface InstructionLocationV2 {
+  directory: string
+  // The project root (location.project.directory). Outside home the walk stops here.
+  projectRoot?: string
 }
 
 const OPENING_TAG = "<instruction_file"
@@ -38,7 +47,7 @@ export async function discoverInstructionPaths(
   const home = environment.homedir ?? osHomedir()
   const disableClaudeCode = effectBoolean(env.OPENCODE_DISABLE_CLAUDE_CODE) ||
     effectBoolean(env.OPENCODE_DISABLE_CLAUDE_CODE_PROMPT)
-  const configDirectory = env.OPENCODE_CONFIG_DIR ?? join(env.XDG_CONFIG_HOME || join(home, ".config"), "opencode")
+  const configDirectory = globalConfigDirectory(env, home, environment.globalConfigDir)
   const paths = new Set<string>()
 
   const globalFiles = [
@@ -63,6 +72,78 @@ export async function discoverInstructionPaths(
     }
   }
   return [...paths]
+}
+
+/**
+ * Mirrors OpenCode 2.x discovery (config/plugin/instruction.ts and
+ * instruction-discovery.ts, identical in v2.4.5 and v2.5.1): the global
+ * AGENTS.md, else ~/.claude/CLAUDE.md; then, in every directory from the
+ * session directory up to home (or to the project root when the directory is
+ * outside home), that directory's AGENTS.md, else its CLAUDE.md. Nearest first.
+ * Unlike 1.x it picks per directory, so a root AGENTS.md no longer hides a
+ * nested CLAUDE.md, and CONTEXT.md is not read.
+ */
+export async function discoverInstructionPathsV2(
+  location: InstructionLocationV2,
+  environment: InstructionEnvironment = {},
+): Promise<string[]> {
+  const env = environment.env ?? process.env
+  const home = environment.homedir ?? env.OPENCODE_TEST_HOME ?? osHomedir()
+  const claude = !(truthy(env.OPENCODE_DISABLE_CLAUDE_CODE) || truthy(env.OPENCODE_DISABLE_CLAUDE_CODE_PROMPT))
+  const project = !truthy(env.OPENCODE_CONFIG_PROJECT_DISABLE ?? env.OPENCODE_DISABLE_PROJECT_CONFIG)
+  const configDirectory = globalConfigDirectory(env, home, environment.globalConfigDir)
+  const paths = new Set<string>()
+
+  const globalFiles = [join(configDirectory, "AGENTS.md"), ...(claude ? [join(home, ".claude", "CLAUDE.md")] : [])]
+  for (const file of globalFiles) {
+    if (await exists(file)) {
+      paths.add(resolve(file))
+      break
+    }
+  }
+
+  const start = resolve(location.directory)
+  const root = location.projectRoot ? resolve(location.projectRoot) : undefined
+  if (project && (root === undefined || containsDirectory(root, start))) {
+    const stop = containsDirectory(resolve(home), start) ? resolve(home) : root
+    const names = claude ? ["AGENTS.md", "CLAUDE.md"] : ["AGENTS.md"]
+    for (const directory of ancestors(start, stop)) {
+      for (const name of names) {
+        const file = join(directory, name)
+        if (await exists(file)) {
+          paths.add(resolve(file))
+          break
+        }
+      }
+    }
+  }
+  return [...paths]
+}
+
+function globalConfigDirectory(
+  env: Readonly<Record<string, string | undefined>>,
+  home: string,
+  override: string | undefined,
+): string {
+  return override ?? env.OPENCODE_CONFIG_DIR ?? join(env.XDG_CONFIG_HOME || join(home, ".config"), "opencode")
+}
+
+function ancestors(start: string, stop: string | undefined): string[] {
+  const dirs: string[] = []
+  let current = start
+  while (true) {
+    dirs.push(current)
+    if (stop !== undefined && current === stop) break
+    const parent = dirname(current)
+    if (parent === current) break
+    current = parent
+  }
+  return dirs
+}
+
+function containsDirectory(parent: string, child: string): boolean {
+  const rel = relative(parent, child)
+  return rel === "" || (!rel.startsWith("..") && !isAbsolute(rel))
 }
 
 /** Resolves configured paths: `~/` from the home directory, others from the session directory. */
