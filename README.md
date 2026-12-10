@@ -145,6 +145,25 @@ On OpenCode 1.x and on the 2.x event fallback, `escalate-only` means the plugin 
 
 On OpenCode 2.x the plugin reviews inside `ctx.permission.hook("evaluate")`, before anyone is asked. The verdict changes the request's effect, so the result is the same in every client: TUI, web UI from `opencode serve`, desktop app, and `opencode run`. An event-driven reply cannot serve `run` or other unattended sessions, which reject a pending ask at once. OpenCode awaits evaluate hooks without a timeout, so the plugin bounds each review itself: two model attempts at `timeoutMs` each, plus 15 seconds. Past that the review counts as failed and the human is asked. A deny settled by OpenCode's rules or a managed policy never reaches the hook. On 2.x the reviewer reads the instruction files 2.x itself loads (per directory: `AGENTS.md`, else `CLAUDE.md`). Runtimes without the hook fall back to the event reviewer.
 
+### OpenCode 2.x: a later hook that overrides the verdict (`reviewPath`)
+
+OpenCode activates internal "pre" plugins first, then configured plugins, then internal "post" plugins, and runs evaluate hooks in that order. A distribution can ship a "post" evaluate hook, for example one that turns every allow into ask. That hook runs after this plugin's, so an allow from the reviewer becomes ask again, and a request the rules allow is never reviewed at all. `reviewPath` moves the review to where it can still settle the request:
+
+| `reviewPath` | Where the review settles a request |
+| --- | --- |
+| `"evaluate"` (default) | In the evaluate hook, as above. |
+| `"reply"` | On the published ask. The plugin reviews each ask and replies `once` (with `may-allow`) or rejects it with the reason. The evaluate hook reviews nothing; it only raises `reviewAllowed` and `outsidePaths` requests to ask, so they reach the reply path. |
+| `"auto"` | Both. The evaluate hook reviews as on the evaluate path and records what it settled. A published ask that hook allowed gets `once` without a second review; one it settled as ask stays with the human; one it never reviewed (an allow that a later hook raised) is reviewed on the reply path. |
+
+On the reply path the human answers whatever the review does not settle:
+- A request OpenCode marks `required` (a managed-policy ask) is never answered.
+- The reply is never `always`: no session approval is saved.
+- A review that fails, or runs past two `timeoutMs` attempts plus 15 seconds, leaves the ask open. It is not rejected.
+- With `escalate-only`, an allow verdict leaves the ask open, as on the 1.x path; only a deny is sent.
+- The reviewer's own sessions and asks from other locations are ignored, and each request is reviewed once.
+
+A reply needs someone to be asked. In `opencode run` and other unattended sessions, OpenCode settles an ask from its unattended rules before any reply can arrive, so use `"evaluate"` there.
+
 ## Choosing Rules
 
 Use OpenCode's three permission outcomes deliberately:
@@ -179,6 +198,7 @@ The plugin tuple accepts these options:
 | `mode` | `"escalate-only"` | `"escalate-only"`: the plugin may only make a request stricter (allow to ask, ask to deny) and never approves one, so an approved request still goes to the human. `"may-allow"`: the plugin may also approve an ask. A request OpenCode marks `required` (a managed-policy ask) is never approved in either mode. See [Modes](#modes). |
 | `reviewAllowed` | `false` | OpenCode 2.x only: also review requests the rules already allow, so the reviewer can escalate them to ask or deny. Each one costs a model call. |
 | `outsidePaths` | unset (off) | OpenCode 2.x only. An ordered list of `{ "path": glob, "effect": "allow" \| "ask" }`, last match wins, `~` expanded. When set, every shell command is checked: if a path argument (absolute, `~`, `$HOME`, a `..` path, a redirect target or a `--opt=value`) is outside the project and not allowed by the list, or cannot be read because of `$VAR`, backticks or `$(...)`, an allowed command is escalated to ask and reviewed. Commands inside the project and the allowed folders cost no model call. OpenCode 2.x checks shell commands against `external_directory` only for `cd`-style targets, so without this `cat ~/.ssh/key` is never asked about. Best effort: a script or interpreter one-liner can reach files it does not name. Example: `[{ "path": "/tmp/*", "effect": "allow" }, { "path": "/tmp/claude-*", "effect": "ask" }]`. |
+| `reviewPath` | `"evaluate"` | OpenCode 2.x only: `"evaluate"`, `"reply"` or `"auto"`. Use `"reply"` or `"auto"` when a later evaluate hook (a distribution's "post" plugin) can turn the reviewer's allow back into ask. See [A later hook that overrides the verdict](#opencode-2x-a-later-hook-that-overrides-the-verdict-reviewpath). |
 | `globalConfigDir` | OpenCode's | The global config directory used to find the global `AGENTS.md`. Defaults to `OPENCODE_CONFIG_DIR`, else `$XDG_CONFIG_HOME/opencode`. For a distribution that keeps its config elsewhere. |
 | `maxOutputTokens` | unset | Output-token cap for the reviewer's own requests, from 64 to 1,000,000, set through OpenCode's `chat.params` hook (1.x) or session `generate` hook (2.x) for the reviewer agent only. It covers both model attempts (the fallback runs as the reviewer agent too) and never changes other agents. Use it with a slow local model, where one runaway review would otherwise hold the server for the model's whole output limit. A cut-off reply is an invalid decision, so it fails closed. |
 | `instructionsMaxChars` | `64000` | Cap on the combined instruction text, from 1,000 to 500,000 characters. Over the cap, the middle is cut and the start and end are kept. |

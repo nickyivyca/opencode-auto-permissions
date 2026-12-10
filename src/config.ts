@@ -38,6 +38,13 @@ export interface Config {
   // V2 evaluate hook only: send shell commands whose path arguments leave the project and these
   // allowed folders to review, even when the rules allow them. Undefined = off.
   outsidePaths: OutsidePathRule[] | undefined
+  // 2.x server only. Where the review settles a request:
+  // evaluate: in the evaluate hook, before anyone is asked.
+  // reply: on the published ask, through permission.reply. For runtimes where a later evaluate hook
+  //   (a distribution's "post" plugin) can turn the hook's allow back into ask.
+  // auto: both. The evaluate hook reviews; a published ask that hook allowed gets "once", and one it
+  //   never reviewed is reviewed on the reply path.
+  reviewPath: "evaluate" | "reply" | "auto"
 }
 
 export function parseConfig(options: Readonly<Record<string, unknown>>): Config {
@@ -79,6 +86,7 @@ export function parseConfig(options: Readonly<Record<string, unknown>>): Config 
     reviewAllowed: parseBoolean(options.reviewAllowed, "reviewAllowed"),
     globalConfigDir: parseOptionalPath(options.globalConfigDir, "globalConfigDir"),
     outsidePaths: parseOutsidePaths(options.outsidePaths),
+    reviewPath: parseReviewPath(options.reviewPath),
   }
 }
 
@@ -92,6 +100,12 @@ function parseOutsidePaths(value: unknown): OutsidePathRule[] | undefined {
     if (typeof path !== "string" || !path.trim() || (effect !== "allow" && effect !== "ask")) throw invalid()
     return { path: expandRulePath(path.trim()), effect }
   })
+}
+
+function parseReviewPath(value: unknown): Config["reviewPath"] {
+  if (value === undefined) return "evaluate"
+  if (value === "evaluate" || value === "reply" || value === "auto") return value
+  throw new Error('Auto Permissions reviewPath must be "evaluate", "reply", or "auto"')
 }
 
 function parseMode(value: unknown): Config["mode"] {

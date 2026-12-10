@@ -21,6 +21,8 @@ export interface PermissionRequest {
   // Review conditions a plugin attached to its own permission request
   // (metadata.review). Set by plugin code from its configuration, never by the agent.
   toolConditions?: string
+  // metadata.required: a managed-policy ask. Only a human answers it.
+  required?: boolean
   protocol: PermissionProtocol
 }
 

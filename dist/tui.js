@@ -236,6 +236,7 @@ function normalizeAskedEvent(event) {
       always: stringArray(data.always ?? data.save),
       ...normalizeTool(data.source) ? { source: normalizeTool(data.source) } : {},
       ...toolConditions(data.metadata) ? { toolConditions: toolConditions(data.metadata) } : {},
+      ...isRecord(data.metadata) && data.metadata.required === true ? { required: true } : {},
       protocol: "v2"
     };
   }
@@ -681,7 +682,8 @@ function parseConfig(options) {
     mode: parseMode(options.mode),
     reviewAllowed: parseBoolean(options.reviewAllowed, "reviewAllowed"),
     globalConfigDir: parseOptionalPath(options.globalConfigDir, "globalConfigDir"),
-    outsidePaths: parseOutsidePaths(options.outsidePaths)
+    outsidePaths: parseOutsidePaths(options.outsidePaths),
+    reviewPath: parseReviewPath(options.reviewPath)
   };
 }
 function parseOutsidePaths(value) {
@@ -698,6 +700,13 @@ function parseOutsidePaths(value) {
       throw invalid();
     return { path: expandRulePath(path.trim()), effect };
   });
+}
+function parseReviewPath(value) {
+  if (value === undefined)
+    return "evaluate";
+  if (value === "evaluate" || value === "reply" || value === "auto")
+    return value;
+  throw new Error('Auto Permissions reviewPath must be "evaluate", "reply", or "auto"');
 }
 function parseMode(value) {
   if (value === undefined)
@@ -1426,6 +1435,202 @@ function isRecord3(value) {
   return typeof value === "object" && value !== null && !Array.isArray(value);
 }
 
+// src/evaluate.ts
+import { randomUUID as randomUUID2 } from "crypto";
+function settleEffect(before, outcome, config, required) {
+  if (before === "deny")
+    return { effect: "deny" };
+  if ("failure" in outcome)
+    return { effect: "ask" };
+  const { decision } = outcome;
+  switch (decision.kind) {
+    case "deny":
+      return { effect: "deny", message: denialContinuation(decision.reason, "denied") };
+    case "ask":
+      return { effect: "ask" };
+    case "allow":
+    case "allow_session":
+      if (before === "ask" && config.mode === "may-allow" && !required)
+        return { effect: "allow" };
+      return { effect: before };
+  }
+}
+function evaluationRequest(event) {
+  return normalizeAskedEvent({
+    type: "permission.v2.asked",
+    data: {
+      id: `eval_${randomUUID2()}`,
+      sessionID: event.sessionID,
+      action: event.action,
+      resources: [...event.resources],
+      save: [],
+      ...event.metadata ? { metadata: event.metadata } : {},
+      ...event.source ? { source: event.source } : {}
+    }
+  });
+}
+function shouldReview(event, config) {
+  if (event.agent === REVIEWER_AGENT_ID)
+    return false;
+  if (event.effect === "ask")
+    return true;
+  return event.effect === "allow" && config.reviewAllowed;
+}
+function evaluationBudgetMs(config) {
+  return config.timeoutMs * 2 + 15000;
+}
+function outsidePathCount(event, config, location) {
+  if (!config.outsidePaths || event.effect !== "allow")
+    return 0;
+  if (event.action !== "shell" && event.action !== "bash")
+    return 0;
+  const cwd = location?.directory;
+  if (!cwd)
+    return 0;
+  const roots = [cwd, ...location?.project?.directory ? [location.project.directory] : []];
+  return event.resources.reduce((count2, command) => count2 + outsidePaths(command, { roots, rules: config.outsidePaths }, cwd).length, 0);
+}
+function installEvaluateHook(permission, decider, config, location, onSettled) {
+  return permission.hook("evaluate", async (event) => {
+    if (event.agent === REVIEWER_AGENT_ID)
+      return;
+    const outside = outsidePathCount(event, config, location);
+    if (outside === 0 && !shouldReview(event, config))
+      return;
+    const request = evaluationRequest(event);
+    if (!request)
+      return;
+    const original = event.effect;
+    const before = outside > 0 ? "ask" : original;
+    const required = event.metadata?.required === true;
+    const startedAt = performance.now();
+    writeDiagnostic(config.diagnosticsPath, {
+      timestamp: new Date().toISOString(),
+      event: "request_received",
+      requestID: request.id,
+      sessionID: request.sessionID,
+      protocol: "v2-evaluate",
+      action: request.action,
+      resourceCount: request.resources.length,
+      effectBefore: original,
+      ...outside > 0 ? { escalatedBy: "outside_path", outsidePathCount: outside } : {}
+    });
+    const controller = new AbortController;
+    let timer;
+    const budget = new Promise((_resolve, reject) => {
+      timer = setTimeout(() => {
+        controller.abort("evaluate budget exceeded");
+        reject(new Error("Permission review timed out"));
+      }, evaluationBudgetMs(config));
+    });
+    let outcome;
+    let source;
+    try {
+      const result = await Promise.race([decider.decide(request, controller.signal), budget]);
+      if (!result)
+        throw new Error("Permission review timed out");
+      outcome = { decision: result.decision };
+      source = result.source;
+    } catch (error) {
+      outcome = { failure: error };
+    } finally {
+      clearTimeout(timer);
+    }
+    const settled = settleEffect(before, outcome, config, required);
+    const common = {
+      timestamp: new Date().toISOString(),
+      requestID: request.id,
+      sessionID: request.sessionID,
+      protocol: "v2-evaluate",
+      action: request.action,
+      resourceCount: request.resources.length,
+      elapsedMs: Math.round(performance.now() - startedAt),
+      mode: config.mode,
+      effectBefore: original,
+      effectAfter: config.shadow ? original : settled.effect,
+      ...outside > 0 ? { escalatedBy: "outside_path", outsidePathCount: outside } : {},
+      ...required ? { required: true } : {},
+      shadow: config.shadow
+    };
+    if ("failure" in outcome) {
+      const described = describeError(outcome.failure);
+      writeDiagnostic(config.diagnosticsPath, {
+        ...common,
+        event: "failure",
+        failureCategory: failureCategory(outcome.failure),
+        errorName: described.name,
+        errorMessage: described.message
+      });
+    } else {
+      writeDiagnostic(config.diagnosticsPath, {
+        ...common,
+        event: "decision",
+        ...source ? { source } : {},
+        decision: outcome.decision.kind,
+        reasonCode: outcome.decision.reasonCode,
+        reason: outcome.decision.reason
+      });
+    }
+    onSettled?.(event, config.shadow ? original : settled.effect);
+    if (config.shadow)
+      return;
+    event.effect = settled.effect;
+    if (settled.message)
+      event.message = settled.message;
+  });
+}
+
+// src/reply-path.ts
+var LEDGER_LIMIT = 512;
+var LEDGER_TTL_MS = 15 * 60000;
+function createSettledLedger(now = Date.now) {
+  const records = new Map;
+  return {
+    record(key, settled) {
+      records.delete(key);
+      records.set(key, { settled, at: now() });
+      while (records.size > LEDGER_LIMIT) {
+        const oldest = records.keys().next().value;
+        if (oldest === undefined)
+          break;
+        records.delete(oldest);
+      }
+    },
+    lookup(key) {
+      const entry = records.get(key);
+      if (!entry)
+        return;
+      if (now() - entry.at > LEDGER_TTL_MS) {
+        records.delete(key);
+        return;
+      }
+      return entry.settled;
+    },
+    clear() {
+      records.clear();
+    }
+  };
+}
+function evaluationKey(event) {
+  return JSON.stringify([event.sessionID, event.source?.messageID ?? null, event.source?.id ?? null, event.action, [...event.resources]]);
+}
+function requestKey(request) {
+  return evaluationKey({
+    sessionID: request.sessionID,
+    action: request.action,
+    resources: request.resources,
+    ...request.source ? { source: { type: "tool", messageID: request.source.messageID, id: request.source.callID } } : {}
+  });
+}
+function installEscalationHook(permission, config, location) {
+  return permission.hook("evaluate", (event) => {
+    if (config.shadow || event.agent === REVIEWER_AGENT_ID || event.effect !== "allow")
+      return;
+    if (config.reviewAllowed || outsidePathCount(event, config, location) > 0)
+      event.effect = "ask";
+  });
+}
+
 // src/reviewer.ts
 function createDecider(context, config, client) {
   const sharedReviews = new Map;
@@ -1494,40 +1699,53 @@ function installReviewer(context, overrides = {}) {
     if (reply)
       cancelReview(config, inFlight, reply.requestID);
   });
-  const offAsked = context.data.on("permission.v2.asked", (event) => {
-    const asked = normalizeAskedEvent(event);
+  const fallback = overrides.humanFallback;
+  const onAsked = (asked) => {
     if (!asked || !protocols.has(asked.protocol) || inFlight.has(asked.id))
       return;
+    if (asked.required) {
+      writeSkipped(config, asked, "required");
+      return;
+    }
+    let prior;
+    const settled = fallback?.settled?.lookup(requestKey(asked));
+    if (settled !== undefined) {
+      if (settled !== "allow") {
+        writeSkipped(config, asked, "settled_by_evaluate");
+        return;
+      }
+      prior = {
+        decision: {
+          kind: "allow",
+          reasonCode: "evaluate_review_reused",
+          reason: "The evaluate hook's review allowed this request; a later permission hook raised it to ask."
+        },
+        source: "evaluate"
+      };
+    }
     const controller = new AbortController;
     const startedAt = performance.now();
     writeReceived(config, asked);
     inFlight.set(asked.id, controller);
-    reviewAndReply(context, client, config, decider, asked, controller.signal, overrides, startedAt).catch(async (error) => {
-      if (controller.signal.aborted)
+    const run = reviewAndReply(context, client, config, decider, asked, controller.signal, overrides, startedAt, prior);
+    const budgeted = fallback ? withBudget(run, fallback.budgetMs, controller) : run;
+    budgeted.catch(async (error) => {
+      if (controller.signal.aborted && !isBudgetError(error))
         return;
+      if (fallback) {
+        leaveAfterFailure(context, config, asked, startedAt, error, overrides);
+        return;
+      }
       await rejectAfterFailure(context, client, config, asked, startedAt, error, overrides);
     }).finally(() => {
       if (inFlight.get(asked.id) === controller)
         inFlight.delete(asked.id);
     });
-  });
+  };
+  const offAsked = context.data.on("permission.v2.asked", (event) => onAsked(normalizeAskedEvent(event)));
   const offStableAsked = context.data.on("permission.asked", (event) => {
     const normalized = normalizeAskedEvent(event);
-    const asked = normalized && configuredProtocols.length === 1 ? { ...normalized, protocol: configuredProtocols[0] } : normalized;
-    if (!asked || !protocols.has(asked.protocol) || inFlight.has(asked.id))
-      return;
-    const controller = new AbortController;
-    const startedAt = performance.now();
-    writeReceived(config, asked);
-    inFlight.set(asked.id, controller);
-    reviewAndReply(context, client, config, decider, asked, controller.signal, overrides, startedAt).catch(async (error) => {
-      if (controller.signal.aborted)
-        return;
-      await rejectAfterFailure(context, client, config, asked, startedAt, error, overrides);
-    }).finally(() => {
-      if (inFlight.get(asked.id) === controller)
-        inFlight.delete(asked.id);
-    });
+    onAsked(normalized && configuredProtocols.length === 1 ? { ...normalized, protocol: configuredProtocols[0] } : normalized);
   });
   return () => {
     offAsked();
@@ -1540,11 +1758,12 @@ function installReviewer(context, overrides = {}) {
     inFlight.clear();
   };
 }
-async function reviewAndReply(context, client, config, decider, request, parentSignal, overrides, startedAt) {
-  const outcome = await decider.decide(request, parentSignal);
+async function reviewAndReply(context, client, config, decider, request, parentSignal, overrides, startedAt, prior) {
+  const outcome = prior ?? await decider.decide(request, parentSignal);
   if (!outcome || parentSignal.aborted)
     return;
-  const { decision, source, input } = outcome;
+  const { decision, source } = outcome;
+  const input = outcome.input;
   overrides.onDecision?.(request, decision, config.shadow);
   if (config.shadow) {
     writeDecision(config, request, startedAt, decision, source);
@@ -1563,7 +1782,7 @@ async function reviewAndReply(context, client, config, decider, request, parentS
   if (!pending || parentSignal.aborted)
     return;
   if (decision.kind === "allow" || decision.kind === "allow_session") {
-    const reply = decision.kind === "allow_session" && eligibleForSessionApproval(config, request, input) ? "always" : "once";
+    const reply = decision.kind === "allow_session" && !overrides.humanFallback && input && eligibleForSessionApproval(config, request, input) ? "always" : "once";
     const result2 = await client.reply({
       sessionID: request.sessionID,
       requestID: request.id,
@@ -1602,6 +1821,32 @@ async function rejectAfterFailure(context, client, config, request, startedAt, e
   context.showToast?.({ title: "Blocked", message: reason, variant: "warning", duration: 4000 });
   if (result === "replied")
     context.resumeAfterDenial?.(request.sessionID, reason, "review_failed");
+}
+var BUDGET_ERROR = "Permission review exceeded its budget";
+function withBudget(run, budgetMs, controller) {
+  let timer;
+  const budget = new Promise((_resolve, reject) => {
+    timer = setTimeout(() => {
+      controller.abort("review budget exceeded");
+      reject(new Error(BUDGET_ERROR));
+    }, budgetMs);
+  });
+  return Promise.race([run, budget]).finally(() => clearTimeout(timer));
+}
+function isBudgetError(error) {
+  return error instanceof Error && error.message === BUDGET_ERROR;
+}
+function leaveAfterFailure(context, config, request, startedAt, error, overrides) {
+  writeFailure(config, request, startedAt, error, "manual");
+  overrides.onFailure?.(request, error);
+  if (config.shadow)
+    return;
+  context.showToast?.({
+    title: "Needs your approval",
+    message: "Permission review could not complete, so this request is left to you.",
+    variant: "info",
+    duration: 8000
+  });
 }
 function eligibleForSessionApproval(config, request, input) {
   if (!config.sessionApprovals || request.always.length === 0)
@@ -1656,7 +1901,7 @@ function writeDecision(config, request, startedAt, decision, source, replyResult
     ...approvalScope ? { approvalScope } : {}
   });
 }
-function writeFailure(config, request, startedAt, error) {
+function writeFailure(config, request, startedAt, error, replyResult) {
   const described = describeError(error);
   writeDiagnostic(config.diagnosticsPath, {
     timestamp: new Date().toISOString(),
@@ -1672,7 +1917,20 @@ function writeFailure(config, request, startedAt, error) {
     errorMessage: described.message,
     ...described.tag ? { errorTag: described.tag } : {},
     ...described.code !== undefined ? { errorCode: described.code } : {},
-    ...described.status !== undefined ? { errorStatus: described.status } : {}
+    ...described.status !== undefined ? { errorStatus: described.status } : {},
+    ...replyResult ? { replyResult } : {}
+  });
+}
+function writeSkipped(config, request, skipReason) {
+  writeDiagnostic(config.diagnosticsPath, {
+    timestamp: new Date().toISOString(),
+    event: "request_skipped",
+    requestID: request.id,
+    sessionID: request.sessionID,
+    protocol: request.protocol,
+    action: request.action,
+    resourceCount: request.resources.length,
+    skipReason
   });
 }
 function writeReceived(config, request) {

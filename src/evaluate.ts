@@ -120,6 +120,7 @@ export function installEvaluateHook(
   decider: Decider,
   config: Config,
   location?: EvaluateLocation,
+  onSettled?: (event: PermissionEvaluation, settled: PermissionEffect) => void,
 ): Promise<unknown> {
   return permission.hook("evaluate", async (event) => {
     if (event.agent === REVIEWER_AGENT_ID) return
@@ -201,6 +202,7 @@ export function installEvaluateHook(
         reason: outcome.decision.reason,
       })
     }
+    onSettled?.(event, config.shadow ? original : settled.effect)
     if (config.shadow) return
     event.effect = settled.effect
     if (settled.message) event.message = settled.message

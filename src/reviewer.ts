@@ -29,15 +29,28 @@ import type {
 import { parseDecision } from "./verdict.ts"
 import { describeError, failureCategory, writeDiagnostic } from "./diagnostics.ts"
 import { writeUsage, type UsageRecord } from "./usage.ts"
+import { requestKey, type SettledLedger } from "./reply-path.ts"
 
 export interface ReviewerOverrides {
   client?: ReviewerClient
   protocols?: PermissionProtocol[]
   onDecision?(request: PermissionRequest, decision: Decision, shadow: boolean): void
   onFailure?(request: PermissionRequest, error: unknown): void
+  humanFallback?: HumanFallback
 }
 
-export type DecisionSource = "policy" | "model" | "session"
+/**
+ * reviewPath "reply" and "auto": the published ask is the request, and the human answers whatever
+ * the review does not settle. The reply is never "always", and a review that fails or runs past
+ * budgetMs leaves the ask open instead of rejecting it.
+ */
+export interface HumanFallback {
+  budgetMs: number
+  // "auto" only: what the evaluate hook's own review settled for each request.
+  settled?: SettledLedger
+}
+
+export type DecisionSource = "policy" | "model" | "session" | "evaluate"
 
 export interface DecisionOutcome {
   decision: Decision
@@ -127,43 +140,57 @@ export function installReviewer(context: RuntimeContext, overrides: ReviewerOver
     if (reply) cancelReview(config, inFlight, reply.requestID)
   })
 
-  const offAsked = context.data.on("permission.v2.asked", (event) => {
-    const asked = normalizeAskedEvent(event)
-    if (!asked || !protocols.has(asked.protocol) || inFlight.has(asked.id))
+  const fallback = overrides.humanFallback
+  const onAsked = (asked: PermissionRequest | null) => {
+    if (!asked || !protocols.has(asked.protocol) || inFlight.has(asked.id)) return
+    if (asked.required) {
+      // A managed-policy ask: only a human answers it.
+      writeSkipped(config, asked, "required")
       return
+    }
+    let prior: Pick<DecisionOutcome, "decision" | "source"> | undefined
+    const settled = fallback?.settled?.lookup(requestKey(asked))
+    if (settled !== undefined) {
+      if (settled !== "allow") {
+        writeSkipped(config, asked, "settled_by_evaluate")
+        return
+      }
+      prior = {
+        decision: {
+          kind: "allow",
+          reasonCode: "evaluate_review_reused",
+          reason: "The evaluate hook's review allowed this request; a later permission hook raised it to ask.",
+        },
+        source: "evaluate",
+      }
+    }
 
     const controller = new AbortController()
     const startedAt = performance.now()
     writeReceived(config, asked)
     inFlight.set(asked.id, controller)
-    void reviewAndReply(context, client, config, decider, asked, controller.signal, overrides, startedAt)
+    const run = reviewAndReply(context, client, config, decider, asked, controller.signal, overrides, startedAt, prior)
+    const budgeted = fallback ? withBudget(run, fallback.budgetMs, controller) : run
+    void budgeted
       .catch(async (error) => {
-        if (controller.signal.aborted) return
+        if (controller.signal.aborted && !isBudgetError(error)) return
+        if (fallback) {
+          leaveAfterFailure(context, config, asked, startedAt, error, overrides)
+          return
+        }
         await rejectAfterFailure(context, client, config, asked, startedAt, error, overrides)
       })
       .finally(() => {
         if (inFlight.get(asked.id) === controller) inFlight.delete(asked.id)
       })
-  })
+  }
+
+  const offAsked = context.data.on("permission.v2.asked", (event) => onAsked(normalizeAskedEvent(event)))
   const offStableAsked = context.data.on("permission.asked", (event) => {
     const normalized = normalizeAskedEvent(event)
-    const asked = normalized && configuredProtocols.length === 1
+    onAsked(normalized && configuredProtocols.length === 1
       ? { ...normalized, protocol: configuredProtocols[0]! }
-      : normalized
-    if (!asked || !protocols.has(asked.protocol) || inFlight.has(asked.id))
-      return
-    const controller = new AbortController()
-    const startedAt = performance.now()
-    writeReceived(config, asked)
-    inFlight.set(asked.id, controller)
-    void reviewAndReply(context, client, config, decider, asked, controller.signal, overrides, startedAt)
-      .catch(async (error) => {
-        if (controller.signal.aborted) return
-        await rejectAfterFailure(context, client, config, asked, startedAt, error, overrides)
-      })
-      .finally(() => {
-        if (inFlight.get(asked.id) === controller) inFlight.delete(asked.id)
-      })
+      : normalized)
   })
 
   return () => {
@@ -186,10 +213,12 @@ async function reviewAndReply(
   parentSignal: AbortSignal,
   overrides: ReviewerOverrides,
   startedAt: number,
+  prior?: Pick<DecisionOutcome, "decision" | "source">,
 ): Promise<void> {
-  const outcome = await decider.decide(request, parentSignal)
+  const outcome = prior ?? await decider.decide(request, parentSignal)
   if (!outcome || parentSignal.aborted) return
-  const { decision, source, input } = outcome
+  const { decision, source } = outcome
+  const input = (outcome as Partial<DecisionOutcome>).input
 
   overrides.onDecision?.(request, decision, config.shadow)
   if (config.shadow) {
@@ -214,7 +243,8 @@ async function reviewAndReply(
   if (!pending || parentSignal.aborted) return
 
   if (decision.kind === "allow" || decision.kind === "allow_session") {
-    const reply = decision.kind === "allow_session" && eligibleForSessionApproval(config, request, input)
+    const reply = decision.kind === "allow_session" && !overrides.humanFallback && input
+      && eligibleForSessionApproval(config, request, input)
       ? "always"
       : "once"
     const result = await client.reply({
@@ -275,6 +305,43 @@ async function rejectAfterFailure(
   if (result === "replied") context.resumeAfterDenial?.(request.sessionID, reason, "review_failed")
 }
 
+const BUDGET_ERROR = "Permission review exceeded its budget"
+
+function withBudget(run: Promise<void>, budgetMs: number, controller: AbortController): Promise<void> {
+  let timer: ReturnType<typeof setTimeout> | undefined
+  const budget = new Promise<never>((_resolve, reject) => {
+    timer = setTimeout(() => {
+      controller.abort("review budget exceeded")
+      reject(new Error(BUDGET_ERROR))
+    }, budgetMs)
+  })
+  return Promise.race([run, budget]).finally(() => clearTimeout(timer))
+}
+
+function isBudgetError(error: unknown): boolean {
+  return error instanceof Error && error.message === BUDGET_ERROR
+}
+
+/** The human-fallback answer to a failed review: no reply, so OpenCode's own prompt stays open. */
+function leaveAfterFailure(
+  context: RuntimeContext,
+  config: Config,
+  request: PermissionRequest,
+  startedAt: number,
+  error: unknown,
+  overrides: ReviewerOverrides,
+): void {
+  writeFailure(config, request, startedAt, error, "manual")
+  overrides.onFailure?.(request, error)
+  if (config.shadow) return
+  context.showToast?.({
+    title: "Needs your approval",
+    message: "Permission review could not complete, so this request is left to you.",
+    variant: "info",
+    duration: 8_000,
+  })
+}
+
 function eligibleForSessionApproval(
   config: Config,
   request: PermissionRequest,
@@ -332,7 +399,7 @@ function writeDecision(
   request: PermissionRequest,
   startedAt: number,
   decision: Decision,
-  source: "policy" | "model" | "session",
+  source: DecisionSource,
   replyResult?: "replied" | "replied_with_reason" | "not_found" | "manual",
   approvalScope?: "once" | "session",
 ): void {
@@ -355,7 +422,13 @@ function writeDecision(
   })
 }
 
-function writeFailure(config: Config, request: PermissionRequest, startedAt: number, error: unknown): void {
+function writeFailure(
+  config: Config,
+  request: PermissionRequest,
+  startedAt: number,
+  error: unknown,
+  replyResult?: "manual",
+): void {
   const described = describeError(error)
   writeDiagnostic(config.diagnosticsPath, {
     timestamp: new Date().toISOString(),
@@ -372,6 +445,20 @@ function writeFailure(config: Config, request: PermissionRequest, startedAt: num
     ...(described.tag ? { errorTag: described.tag } : {}),
     ...(described.code !== undefined ? { errorCode: described.code } : {}),
     ...(described.status !== undefined ? { errorStatus: described.status } : {}),
+    ...(replyResult ? { replyResult } : {}),
+  })
+}
+
+function writeSkipped(config: Config, request: PermissionRequest, skipReason: "required" | "settled_by_evaluate"): void {
+  writeDiagnostic(config.diagnosticsPath, {
+    timestamp: new Date().toISOString(),
+    event: "request_skipped",
+    requestID: request.id,
+    sessionID: request.sessionID,
+    protocol: request.protocol,
+    action: request.action,
+    resourceCount: request.resources.length,
+    skipReason,
   })
 }
 

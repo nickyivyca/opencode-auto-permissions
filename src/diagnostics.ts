@@ -16,6 +16,7 @@ export interface DiagnosticRecord {
     | "model_decision"
     | "request_received"
     | "request_cancelled"
+    | "request_skipped"
     | "decision"
     | "failure"
     | "resumed"
@@ -29,7 +30,8 @@ export interface DiagnosticRecord {
   action?: string
   resourceCount?: number
   elapsedMs?: number
-  source?: "policy" | "model" | "session"
+  // "evaluate": reviewPath "auto" reused the evaluate hook's verdict on the published ask.
+  source?: "policy" | "model" | "session" | "evaluate"
   decision?: Decision["kind"]
   approvalScope?: "once" | "session"
   reasonCode?: string
@@ -61,6 +63,8 @@ export interface DiagnosticRecord {
   // Evaluate hook: an allowed shell command escalated because path arguments left the scope.
   escalatedBy?: "outside_path"
   outsidePathCount?: number
+  // Reply path: why a published ask was left to the human without a review.
+  skipReason?: "required" | "settled_by_evaluate"
 }
 
 export function defaultDiagnosticsPath(): string {

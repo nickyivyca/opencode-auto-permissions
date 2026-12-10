@@ -22,6 +22,7 @@ describe("parseConfig", () => {
       reviewAllowed: false,
       globalConfigDir: undefined,
       outsidePaths: undefined,
+      reviewPath: "evaluate",
     })
   })
 

@@ -58,6 +58,7 @@ export function normalizeAskedEvent(event: unknown): PermissionRequest | null {
       always: stringArray(data.always ?? data.save),
       ...(normalizeTool(data.source) ? { source: normalizeTool(data.source)! } : {}),
       ...(toolConditions(data.metadata) ? { toolConditions: toolConditions(data.metadata)! } : {}),
+      ...(isRecord(data.metadata) && data.metadata.required === true ? { required: true } : {}),
       protocol: "v2",
     }
   }

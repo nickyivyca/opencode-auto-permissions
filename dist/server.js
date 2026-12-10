@@ -22918,7 +22918,8 @@ function parseConfig(options2) {
     mode: parseMode(options2.mode),
     reviewAllowed: parseBoolean(options2.reviewAllowed, "reviewAllowed"),
     globalConfigDir: parseOptionalPath(options2.globalConfigDir, "globalConfigDir"),
-    outsidePaths: parseOutsidePaths(options2.outsidePaths)
+    outsidePaths: parseOutsidePaths(options2.outsidePaths),
+    reviewPath: parseReviewPath(options2.reviewPath)
   };
 }
 function parseOutsidePaths(value3) {
@@ -22935,6 +22936,13 @@ function parseOutsidePaths(value3) {
       throw invalid2();
     return { path: expandRulePath(path.trim()), effect: effect2 };
   });
+}
+function parseReviewPath(value3) {
+  if (value3 === undefined)
+    return "evaluate";
+  if (value3 === "evaluate" || value3 === "reply" || value3 === "auto")
+    return value3;
+  throw new Error('Auto Permissions reviewPath must be "evaluate", "reply", or "auto"');
 }
 function parseMode(value3) {
   if (value3 === undefined)
@@ -23068,6 +23076,7 @@ function normalizeAskedEvent(event) {
       always: stringArray(data.always ?? data.save),
       ...normalizeTool(data.source) ? { source: normalizeTool(data.source) } : {},
       ...toolConditions(data.metadata) ? { toolConditions: toolConditions(data.metadata) } : {},
+      ...isRecord(data.metadata) && data.metadata.required === true ? { required: true } : {},
       protocol: "v2"
     };
   }
@@ -23275,7 +23284,7 @@ function outsidePathCount(event, config, location) {
   const roots = [cwd, ...location?.project?.directory ? [location.project.directory] : []];
   return event.resources.reduce((count, command) => count + outsidePaths(command, { roots, rules: config.outsidePaths }, cwd).length, 0);
 }
-function installEvaluateHook(permission, decider, config, location) {
+function installEvaluateHook(permission, decider, config, location, onSettled) {
   return permission.hook("evaluate", async (event) => {
     if (event.agent === REVIEWER_AGENT_ID)
       return;
@@ -23356,6 +23365,7 @@ function installEvaluateHook(permission, decider, config, location) {
         reason: outcome.decision.reason
       });
     }
+    onSettled?.(event, config.shadow ? original : settled.effect);
     if (config.shadow)
       return;
     event.effect = settled.effect;
@@ -23706,6 +23716,57 @@ function abortError(reason) {
 }
 function isRecord2(value3) {
   return typeof value3 === "object" && value3 !== null && !Array.isArray(value3);
+}
+
+// src/reply-path.ts
+var LEDGER_LIMIT = 512;
+var LEDGER_TTL_MS = 15 * 60000;
+function createSettledLedger(now3 = Date.now) {
+  const records = new Map;
+  return {
+    record(key, settled) {
+      records.delete(key);
+      records.set(key, { settled, at: now3() });
+      while (records.size > LEDGER_LIMIT) {
+        const oldest = records.keys().next().value;
+        if (oldest === undefined)
+          break;
+        records.delete(oldest);
+      }
+    },
+    lookup(key) {
+      const entry = records.get(key);
+      if (!entry)
+        return;
+      if (now3() - entry.at > LEDGER_TTL_MS) {
+        records.delete(key);
+        return;
+      }
+      return entry.settled;
+    },
+    clear() {
+      records.clear();
+    }
+  };
+}
+function evaluationKey(event) {
+  return JSON.stringify([event.sessionID, event.source?.messageID ?? null, event.source?.id ?? null, event.action, [...event.resources]]);
+}
+function requestKey(request3) {
+  return evaluationKey({
+    sessionID: request3.sessionID,
+    action: request3.action,
+    resources: request3.resources,
+    ...request3.source ? { source: { type: "tool", messageID: request3.source.messageID, id: request3.source.callID } } : {}
+  });
+}
+function installEscalationHook(permission, config, location) {
+  return permission.hook("evaluate", (event) => {
+    if (config.shadow || event.agent === REVIEWER_AGENT_ID || event.effect !== "allow")
+      return;
+    if (config.reviewAllowed || outsidePathCount(event, config, location) > 0)
+      event.effect = "ask";
+  });
 }
 
 // src/instructions.ts
@@ -24068,40 +24129,53 @@ function installReviewer(context3, overrides = {}) {
     if (reply)
       cancelReview(config, inFlight, reply.requestID);
   });
-  const offAsked = context3.data.on("permission.v2.asked", (event) => {
-    const asked = normalizeAskedEvent(event);
+  const fallback = overrides.humanFallback;
+  const onAsked = (asked) => {
     if (!asked || !protocols.has(asked.protocol) || inFlight.has(asked.id))
       return;
+    if (asked.required) {
+      writeSkipped(config, asked, "required");
+      return;
+    }
+    let prior;
+    const settled = fallback?.settled?.lookup(requestKey(asked));
+    if (settled !== undefined) {
+      if (settled !== "allow") {
+        writeSkipped(config, asked, "settled_by_evaluate");
+        return;
+      }
+      prior = {
+        decision: {
+          kind: "allow",
+          reasonCode: "evaluate_review_reused",
+          reason: "The evaluate hook's review allowed this request; a later permission hook raised it to ask."
+        },
+        source: "evaluate"
+      };
+    }
     const controller = new AbortController;
     const startedAt = performance.now();
     writeReceived(config, asked);
     inFlight.set(asked.id, controller);
-    reviewAndReply(context3, client, config, decider, asked, controller.signal, overrides, startedAt).catch(async (error) => {
-      if (controller.signal.aborted)
+    const run2 = reviewAndReply(context3, client, config, decider, asked, controller.signal, overrides, startedAt, prior);
+    const budgeted = fallback ? withBudget(run2, fallback.budgetMs, controller) : run2;
+    budgeted.catch(async (error) => {
+      if (controller.signal.aborted && !isBudgetError(error))
         return;
+      if (fallback) {
+        leaveAfterFailure(context3, config, asked, startedAt, error, overrides);
+        return;
+      }
       await rejectAfterFailure(context3, client, config, asked, startedAt, error, overrides);
     }).finally(() => {
       if (inFlight.get(asked.id) === controller)
         inFlight.delete(asked.id);
     });
-  });
+  };
+  const offAsked = context3.data.on("permission.v2.asked", (event) => onAsked(normalizeAskedEvent(event)));
   const offStableAsked = context3.data.on("permission.asked", (event) => {
     const normalized = normalizeAskedEvent(event);
-    const asked = normalized && configuredProtocols.length === 1 ? { ...normalized, protocol: configuredProtocols[0] } : normalized;
-    if (!asked || !protocols.has(asked.protocol) || inFlight.has(asked.id))
-      return;
-    const controller = new AbortController;
-    const startedAt = performance.now();
-    writeReceived(config, asked);
-    inFlight.set(asked.id, controller);
-    reviewAndReply(context3, client, config, decider, asked, controller.signal, overrides, startedAt).catch(async (error) => {
-      if (controller.signal.aborted)
-        return;
-      await rejectAfterFailure(context3, client, config, asked, startedAt, error, overrides);
-    }).finally(() => {
-      if (inFlight.get(asked.id) === controller)
-        inFlight.delete(asked.id);
-    });
+    onAsked(normalized && configuredProtocols.length === 1 ? { ...normalized, protocol: configuredProtocols[0] } : normalized);
   });
   return () => {
     offAsked();
@@ -24114,11 +24188,12 @@ function installReviewer(context3, overrides = {}) {
     inFlight.clear();
   };
 }
-async function reviewAndReply(context3, client, config, decider, request3, parentSignal, overrides, startedAt) {
-  const outcome = await decider.decide(request3, parentSignal);
+async function reviewAndReply(context3, client, config, decider, request3, parentSignal, overrides, startedAt, prior) {
+  const outcome = prior ?? await decider.decide(request3, parentSignal);
   if (!outcome || parentSignal.aborted)
     return;
-  const { decision, source, input } = outcome;
+  const { decision, source } = outcome;
+  const input = outcome.input;
   overrides.onDecision?.(request3, decision, config.shadow);
   if (config.shadow) {
     writeDecision(config, request3, startedAt, decision, source);
@@ -24137,7 +24212,7 @@ async function reviewAndReply(context3, client, config, decider, request3, paren
   if (!pending || parentSignal.aborted)
     return;
   if (decision.kind === "allow" || decision.kind === "allow_session") {
-    const reply = decision.kind === "allow_session" && eligibleForSessionApproval(config, request3, input) ? "always" : "once";
+    const reply = decision.kind === "allow_session" && !overrides.humanFallback && input && eligibleForSessionApproval(config, request3, input) ? "always" : "once";
     const result4 = await client.reply({
       sessionID: request3.sessionID,
       requestID: request3.id,
@@ -24176,6 +24251,32 @@ async function rejectAfterFailure(context3, client, config, request3, startedAt,
   context3.showToast?.({ title: "Blocked", message: reason, variant: "warning", duration: 4000 });
   if (result3 === "replied")
     context3.resumeAfterDenial?.(request3.sessionID, reason, "review_failed");
+}
+var BUDGET_ERROR = "Permission review exceeded its budget";
+function withBudget(run2, budgetMs, controller) {
+  let timer;
+  const budget = new Promise((_resolve, reject) => {
+    timer = setTimeout(() => {
+      controller.abort("review budget exceeded");
+      reject(new Error(BUDGET_ERROR));
+    }, budgetMs);
+  });
+  return Promise.race([run2, budget]).finally(() => clearTimeout(timer));
+}
+function isBudgetError(error) {
+  return error instanceof Error && error.message === BUDGET_ERROR;
+}
+function leaveAfterFailure(context3, config, request3, startedAt, error, overrides) {
+  writeFailure(config, request3, startedAt, error, "manual");
+  overrides.onFailure?.(request3, error);
+  if (config.shadow)
+    return;
+  context3.showToast?.({
+    title: "Needs your approval",
+    message: "Permission review could not complete, so this request is left to you.",
+    variant: "info",
+    duration: 8000
+  });
 }
 function eligibleForSessionApproval(config, request3, input) {
   if (!config.sessionApprovals || request3.always.length === 0)
@@ -24230,7 +24331,7 @@ function writeDecision(config, request3, startedAt, decision, source, replyResul
     ...approvalScope ? { approvalScope } : {}
   });
 }
-function writeFailure(config, request3, startedAt, error) {
+function writeFailure(config, request3, startedAt, error, replyResult) {
   const described = describeError(error);
   writeDiagnostic(config.diagnosticsPath, {
     timestamp: new Date().toISOString(),
@@ -24246,7 +24347,20 @@ function writeFailure(config, request3, startedAt, error) {
     errorMessage: described.message,
     ...described.tag ? { errorTag: described.tag } : {},
     ...described.code !== undefined ? { errorCode: described.code } : {},
-    ...described.status !== undefined ? { errorStatus: described.status } : {}
+    ...described.status !== undefined ? { errorStatus: described.status } : {},
+    ...replyResult ? { replyResult } : {}
+  });
+}
+function writeSkipped(config, request3, skipReason) {
+  writeDiagnostic(config.diagnosticsPath, {
+    timestamp: new Date().toISOString(),
+    event: "request_skipped",
+    requestID: request3.id,
+    sessionID: request3.sessionID,
+    protocol: request3.protocol,
+    action: request3.action,
+    resourceCount: request3.resources.length,
+    skipReason
   });
 }
 function writeReceived(config, request3) {
@@ -24725,9 +24839,13 @@ var v2Plugin = exports_plugin.define({
       return;
     const capOutput = await installReviewerOutputCap(context3, config.maxOutputTokens);
     let cleanup;
-    if (supportsEvaluateReview(context3)) {
+    const canEvaluate = supportsEvaluateReview(context3);
+    const canReply = supportsServerV2Review(context3);
+    if (config.reviewPath !== "evaluate" && canReply) {
+      cleanup = await installServerReplyReviewer(context3, config, canEvaluate);
+    } else if (canEvaluate) {
       cleanup = await installServerEvaluateReviewer(context3, config);
-    } else if (supportsServerV2Review(context3)) {
+    } else if (canReply) {
       cleanup = installServerV2Reviewer(context3, config.diagnosticsPath);
     }
     if (!cleanup) {
@@ -24765,6 +24883,36 @@ async function installServerEvaluateReviewer(context3, config) {
     disposeRegistration(registration);
     decider.dispose();
     runtime.clear();
+  };
+}
+async function installServerReplyReviewer(context3, config, canEvaluate) {
+  const settled = config.reviewPath === "auto" && canEvaluate ? createSettledLedger() : undefined;
+  const stopReply = installServerV2Reviewer(context3, config.diagnosticsPath, {
+    humanFallback: { budgetMs: evaluationBudgetMs(config), ...settled ? { settled } : {} }
+  });
+  let stopEvaluate;
+  try {
+    if (settled) {
+      const runtime = createServerRuntime(context3, config.diagnosticsPath);
+      const decider = createDecider(runtime.context, config, new OpenCodeClientAdapter(context3));
+      const registration = await installEvaluateHook(context3.permission, decider, config, context3.location, (event, effect2) => settled.record(evaluationKey(event), effect2));
+      stopEvaluate = () => {
+        disposeRegistration(registration);
+        decider.dispose();
+        runtime.clear();
+        settled.clear();
+      };
+    } else if (typeof context3.permission?.hook === "function") {
+      const registration = await installEscalationHook(context3.permission, config, context3.location);
+      stopEvaluate = () => void disposeRegistration(registration);
+    }
+  } catch (error) {
+    stopReply();
+    throw error;
+  }
+  return () => {
+    stopEvaluate?.();
+    stopReply();
   };
 }
 async function installReviewerOutputCap(context3, cap) {
@@ -24914,11 +25062,11 @@ function createServerRuntime(context3, diagnosticsPath2) {
     }
   };
 }
-function installServerV2Reviewer(context3, diagnosticsPath2) {
+function installServerV2Reviewer(context3, diagnosticsPath2, overrides = {}) {
   const runtime = createServerRuntime(context3, diagnosticsPath2);
   const { listeners, getSession } = runtime;
   const abortController = new AbortController;
-  const stopReviewer = installReviewer(runtime.context, { protocols: ["v2"] });
+  const stopReviewer = installReviewer(runtime.context, { ...overrides, protocols: ["v2"] });
   const stream = context3.event.subscribe({
     types: ["permission.asked", "permission.replied"],
     signal: abortController.signal
@@ -24937,6 +25085,8 @@ function installServerV2Reviewer(context3, diagnosticsPath2) {
             return;
           }))?.location : undefined);
           if (resolvedLocation && !sameLocation(resolvedLocation, context3.location))
+            continue;
+          if (resolvedLocation?.directory === REVIEWER_DIRECTORY)
             continue;
         }
         for (const handler of listeners.get(event.type) ?? [])

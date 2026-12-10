@@ -3,9 +3,10 @@ import { REVIEWER_AGENT_ID, reviewerSystemPrompt, SERVER_REVIEW_MARKER } from ".
 import { parseConfig } from "./config.ts"
 import { denialContinuation, sameLocation, SERVER_PLUGIN_ID } from "./context.ts"
 import { describeError, writeDiagnostic } from "./diagnostics.ts"
-import { installEvaluateHook, type PermissionHookDomain } from "./evaluate.ts"
+import { evaluationBudgetMs, installEvaluateHook, type PermissionHookDomain } from "./evaluate.ts"
 import { OpenCodeClientAdapter, REVIEWER_DIRECTORY } from "./opencode-client.ts"
-import { createDecider, installReviewer } from "./reviewer.ts"
+import { createSettledLedger, evaluationKey, installEscalationHook } from "./reply-path.ts"
+import { createDecider, installReviewer, type ReviewerOverrides } from "./reviewer.ts"
 import { createStableRuntime, protocolForVersion } from "./stable.ts"
 import type { PermissionRequest, RuntimeContext } from "./types.ts"
 
@@ -36,9 +37,13 @@ const v2Plugin = V2Plugin.define({
     if (context.location?.directory === REVIEWER_DIRECTORY) return
     const capOutput = await installReviewerOutputCap(context, config.maxOutputTokens)
     let cleanup: (() => void) | undefined
-    if (supportsEvaluateReview(context)) {
+    const canEvaluate = supportsEvaluateReview(context)
+    const canReply = supportsServerV2Review(context)
+    if (config.reviewPath !== "evaluate" && canReply) {
+      cleanup = await installServerReplyReviewer(context, config, canEvaluate)
+    } else if (canEvaluate) {
       cleanup = await installServerEvaluateReviewer(context, config)
-    } else if (supportsServerV2Review(context)) {
+    } else if (canReply) {
       cleanup = installServerV2Reviewer(context, config.diagnosticsPath)
     }
     if (!cleanup) {
@@ -94,6 +99,57 @@ async function installServerEvaluateReviewer(context: any, config: ReturnType<ty
     void disposeRegistration(registration)
     decider.dispose()
     runtime.clear()
+  }
+}
+
+/**
+ * reviewPath "reply" and "auto". A distribution may register an evaluate hook that runs after this
+ * plugin's (internal "post" plugins activate after configured ones) and turns any allow back into
+ * ask. Then only a reply to the published ask can approve the request. Either way the human answers
+ * whatever the review does not settle.
+ * - reply: the evaluate hook only raises reviewAllowed and outsidePaths requests to ask.
+ * - auto: the evaluate hook reviews as on the evaluate path and records what it settled, so a
+ *   published ask it allowed is answered "once" without a second review. A published ask it never
+ *   reviewed (an allow raised by a later hook) is reviewed on the reply path.
+ */
+async function installServerReplyReviewer(
+  context: any,
+  config: ReturnType<typeof parseConfig>,
+  canEvaluate: boolean,
+): Promise<() => void> {
+  const settled = config.reviewPath === "auto" && canEvaluate ? createSettledLedger() : undefined
+  const stopReply = installServerV2Reviewer(context, config.diagnosticsPath, {
+    humanFallback: { budgetMs: evaluationBudgetMs(config), ...(settled ? { settled } : {}) },
+  })
+  let stopEvaluate: (() => void) | undefined
+  try {
+    if (settled) {
+      const runtime = createServerRuntime(context, config.diagnosticsPath)
+      const decider = createDecider(runtime.context, config, new OpenCodeClientAdapter(context))
+      const registration = await installEvaluateHook(
+        context.permission as PermissionHookDomain,
+        decider,
+        config,
+        context.location,
+        (event, effect) => settled.record(evaluationKey(event), effect),
+      )
+      stopEvaluate = () => {
+        void disposeRegistration(registration)
+        decider.dispose()
+        runtime.clear()
+        settled.clear()
+      }
+    } else if (typeof context.permission?.hook === "function") {
+      const registration = await installEscalationHook(context.permission as PermissionHookDomain, config, context.location)
+      stopEvaluate = () => void disposeRegistration(registration)
+    }
+  } catch (error) {
+    stopReply()
+    throw error
+  }
+  return () => {
+    stopEvaluate?.()
+    stopReply()
   }
 }
 
@@ -260,11 +316,15 @@ function createServerRuntime(context: any, diagnosticsPath: string | undefined) 
   }
 }
 
-function installServerV2Reviewer(context: any, diagnosticsPath: string | undefined): () => void {
+function installServerV2Reviewer(
+  context: any,
+  diagnosticsPath: string | undefined,
+  overrides: Pick<ReviewerOverrides, "humanFallback"> = {},
+): () => void {
   const runtime = createServerRuntime(context, diagnosticsPath)
   const { listeners, getSession } = runtime
   const abortController = new AbortController()
-  const stopReviewer = installReviewer(runtime.context, { protocols: ["v2"] })
+  const stopReviewer = installReviewer(runtime.context, { ...overrides, protocols: ["v2"] })
   const stream = context.event.subscribe({
     types: ["permission.asked", "permission.replied"],
     signal: abortController.signal,
@@ -282,6 +342,8 @@ function installServerV2Reviewer(context: any, diagnosticsPath: string | undefin
             : undefined
           const resolvedLocation = eventLocation ?? (sessionID ? (await getSession(sessionID).catch(() => undefined))?.location : undefined)
           if (resolvedLocation && !sameLocation(resolvedLocation, context.location)) continue
+          // Never answer the reviewer's own sessions (their agent denies every tool, so this is a backstop).
+          if (resolvedLocation?.directory === REVIEWER_DIRECTORY) continue
         }
         for (const handler of listeners.get(event.type) ?? []) handler(event)
       }
