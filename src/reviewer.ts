@@ -30,6 +30,8 @@ import { parseDecision } from "./verdict.ts"
 import { describeError, failureCategory, writeDiagnostic } from "./diagnostics.ts"
 import { writeUsage, type UsageRecord } from "./usage.ts"
 import { requestKey, type SettledLedger } from "./reply-path.ts"
+import { trustedPathSettlement } from "./evaluate.ts"
+import type { TrustedPaths } from "./trusted-paths.ts"
 
 export interface ReviewerOverrides {
   client?: ReviewerClient
@@ -37,6 +39,8 @@ export interface ReviewerOverrides {
   onDecision?(request: PermissionRequest, decision: Decision, shadow: boolean): void
   onFailure?(request: PermissionRequest, error: unknown): void
   humanFallback?: HumanFallback
+  // 2.x server: trusted folders for external_directory requests, and the plugin location's project.
+  trusted?: { paths: TrustedPaths; projectID?: string }
 }
 
 /**
@@ -50,7 +54,7 @@ export interface HumanFallback {
   settled?: SettledLedger
 }
 
-export type DecisionSource = "policy" | "model" | "session" | "evaluate"
+export type DecisionSource = "policy" | "model" | "session" | "evaluate" | "trusted_path"
 
 export interface DecisionOutcome {
   decision: Decision
@@ -215,27 +219,36 @@ async function reviewAndReply(
   startedAt: number,
   prior?: Pick<DecisionOutcome, "decision" | "source">,
 ): Promise<void> {
-  const outcome = prior ?? await decider.decide(request, parentSignal)
+  const trusted = prior ? undefined : await trustedPathSettlement(
+    { ...request, required: request.required === true },
+    config,
+    overrides.trusted?.paths,
+    overrides.trusted?.projectID,
+  )
+  const outcome = prior
+    ?? (trusted ? { decision: trusted.decision, source: "trusted_path" as const } : undefined)
+    ?? await decider.decide(request, parentSignal)
   if (!outcome || parentSignal.aborted) return
   const { decision, source } = outcome
   const input = (outcome as Partial<DecisionOutcome>).input
+  const extra = trusted ? { trustedPathMatches: trusted.matches } : undefined
 
   overrides.onDecision?.(request, decision, config.shadow)
   if (config.shadow) {
-    writeDecision(config, request, startedAt, decision, source)
+    writeDecision(config, request, startedAt, decision, source, undefined, undefined, extra)
     return
   }
 
   if (decision.kind === "ask") {
     // No reply, so OpenCode's own permission prompt stays open for the human.
     context.showToast?.({ title: "Needs your approval", message: decision.reason, variant: "info", duration: 8_000 })
-    writeDecision(config, request, startedAt, decision, source, "manual")
+    writeDecision(config, request, startedAt, decision, source, "manual", undefined, extra)
     return
   }
 
   if ((decision.kind === "allow" || decision.kind === "allow_session") && config.mode === "escalate-only") {
     // escalate-only never approves: the request stays open for the human.
-    writeDecision(config, request, startedAt, decision, source, "manual")
+    writeDecision(config, request, startedAt, decision, source, "manual", undefined, extra)
     return
   }
 
@@ -253,15 +266,7 @@ async function reviewAndReply(
       reply,
       protocol: request.protocol,
     })
-    writeDecision(
-      config,
-      request,
-      startedAt,
-      decision,
-      source,
-      result,
-      reply === "always" ? "session" : "once",
-    )
+    writeDecision(config, request, startedAt, decision, source, result, reply === "always" ? "session" : "once", extra)
     return
   }
 
@@ -273,7 +278,7 @@ async function reviewAndReply(
     protocol: request.protocol,
   })
   context.showToast?.({ title: "Blocked", message: decision.reason, variant: "warning", duration: 4_000 })
-  writeDecision(config, request, startedAt, decision, source, result)
+  writeDecision(config, request, startedAt, decision, source, result, undefined, extra)
   if (result === "replied") context.resumeAfterDenial?.(request.sessionID, decision.reason, "denied")
 }
 
@@ -402,8 +407,10 @@ function writeDecision(
   source: DecisionSource,
   replyResult?: "replied" | "replied_with_reason" | "not_found" | "manual",
   approvalScope?: "once" | "session",
+  extra?: { trustedPathMatches?: string[] },
 ): void {
   writeDiagnostic(config.diagnosticsPath, {
+    ...extra,
     timestamp: new Date().toISOString(),
     requestID: request.id,
     sessionID: request.sessionID,

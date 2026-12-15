@@ -23,6 +23,7 @@ describe("parseConfig", () => {
       globalConfigDir: undefined,
       outsidePaths: undefined,
       reviewPath: "evaluate",
+      trustedPaths: undefined,
     })
   })
 

@@ -1,5 +1,6 @@
 import type { ReviewModel } from "./types.ts"
 import { expandRulePath, type OutsidePathRule } from "./paths.ts"
+import { parseTrustedRule } from "./trusted-paths.ts"
 import { defaultDiagnosticsPath } from "./diagnostics.ts"
 import { defaultUsagePath } from "./usage.ts"
 
@@ -45,6 +46,11 @@ export interface Config {
   // auto: both. The evaluate hook reviews; a published ask that hook allowed gets "once", and one it
   //   never reviewed is reviewed on the reply path.
   reviewPath: "evaluate" | "reply" | "auto"
+  // 2.x server, may-allow only. Settles an external_directory request without a model call when every
+  // folder it names is inside an "allow" entry. The list given here comes first, then the
+  // trusted-paths.json files in the global config directory and its per-project overlay.
+  // Undefined = off; true = the files only.
+  trustedPaths: OutsidePathRule[] | undefined
 }
 
 export function parseConfig(options: Readonly<Record<string, unknown>>): Config {
@@ -87,6 +93,7 @@ export function parseConfig(options: Readonly<Record<string, unknown>>): Config 
     globalConfigDir: parseOptionalPath(options.globalConfigDir, "globalConfigDir"),
     outsidePaths: parseOutsidePaths(options.outsidePaths),
     reviewPath: parseReviewPath(options.reviewPath),
+    trustedPaths: parseTrustedPaths(options.trustedPaths),
   }
 }
 
@@ -100,6 +107,19 @@ function parseOutsidePaths(value: unknown): OutsidePathRule[] | undefined {
     if (typeof path !== "string" || !path.trim() || (effect !== "allow" && effect !== "ask")) throw invalid()
     return { path: expandRulePath(path.trim()), effect }
   })
+}
+
+function parseTrustedPaths(value: unknown): OutsidePathRule[] | undefined {
+  if (value === undefined || value === false) return undefined
+  if (value === true) return []
+  if (!Array.isArray(value)) {
+    throw new Error('Auto Permissions trustedPaths must be true, false, or a list of { "path": string, "effect": "allow" | "ask" }')
+  }
+  try {
+    return value.map((rule) => parseTrustedRule(rule))
+  } catch (error) {
+    throw new Error(`Auto Permissions trustedPaths: ${(error as Error).message}`)
+  }
 }
 
 function parseReviewPath(value: unknown): Config["reviewPath"] {

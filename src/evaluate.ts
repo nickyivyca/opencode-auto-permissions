@@ -6,6 +6,7 @@ import { describeError, failureCategory, writeDiagnostic } from "./diagnostics.t
 import type { Decider, DecisionSource } from "./reviewer.ts"
 import type { Decision, PermissionRequest } from "./types.ts"
 import { outsidePaths } from "./paths.ts"
+import type { TrustedPaths } from "./trusted-paths.ts"
 
 export type PermissionEffect = "allow" | "ask" | "deny"
 
@@ -91,7 +92,49 @@ export function evaluationBudgetMs(config: Pick<Config, "timeoutMs">): number {
 /** The session's folders, for outside-path routing: its location and project root. */
 export interface EvaluateLocation {
   directory?: string
-  project?: { directory?: string }
+  project?: { id?: string; directory?: string }
+}
+
+export interface TrustedSettlement {
+  decision: Decision
+  matches: string[]
+}
+
+/**
+ * trustedPaths: an external_directory request whose every folder lies inside an "allow" entry is
+ * allowed without a model call. Never another action, never a `required` request, never in
+ * escalate-only mode (it approves nothing there). Undefined means a normal review.
+ */
+export async function trustedPathSettlement(
+  request: { id: string; sessionID: string; action: string; resources: ReadonlyArray<string>; required: boolean },
+  config: Pick<Config, "mode" | "diagnosticsPath">,
+  trusted: TrustedPaths | undefined,
+  projectID: string | undefined,
+): Promise<TrustedSettlement | undefined> {
+  if (!trusted || request.action !== "external_directory" || request.required || config.mode !== "may-allow") {
+    return undefined
+  }
+  const result = await trusted.check(request.resources, projectID)
+  if (!result.trusted) {
+    if (result.invalid) {
+      writeDiagnostic(config.diagnosticsPath, {
+        timestamp: new Date().toISOString(),
+        event: "trusted_paths_invalid",
+        requestID: request.id,
+        sessionID: request.sessionID,
+        trustedPathList: result.invalid,
+      })
+    }
+    return undefined
+  }
+  return {
+    decision: {
+      kind: "allow",
+      reasonCode: "trusted_path",
+      reason: "Every folder in this request is inside a trusted path.",
+    },
+    matches: result.match.matches,
+  }
 }
 
 /**
@@ -121,6 +164,7 @@ export function installEvaluateHook(
   config: Config,
   location?: EvaluateLocation,
   onSettled?: (event: PermissionEvaluation, settled: PermissionEffect) => void,
+  trusted?: TrustedPaths,
 ): Promise<unknown> {
   return permission.hook("evaluate", async (event) => {
     if (event.agent === REVIEWER_AGENT_ID) return
@@ -129,6 +173,38 @@ export function installEvaluateHook(
     const request = evaluationRequest(event)
     if (!request) return
     const original = event.effect
+    const trustedStart = performance.now()
+    const settlement = await trustedPathSettlement(
+      { ...request, required: event.metadata?.required === true },
+      config,
+      trusted,
+      location?.project?.id,
+    )
+    if (settlement) {
+      const effect: PermissionEffect = config.shadow ? original : "allow"
+      writeDiagnostic(config.diagnosticsPath, {
+        timestamp: new Date().toISOString(),
+        event: "decision",
+        requestID: request.id,
+        sessionID: request.sessionID,
+        protocol: "v2-evaluate" as const,
+        action: request.action,
+        resourceCount: request.resources.length,
+        elapsedMs: Math.round(performance.now() - trustedStart),
+        mode: config.mode,
+        effectBefore: original,
+        effectAfter: effect,
+        shadow: config.shadow,
+        source: "trusted_path",
+        decision: settlement.decision.kind,
+        reasonCode: settlement.decision.reasonCode,
+        reason: settlement.decision.reason,
+        trustedPathMatches: settlement.matches,
+      })
+      onSettled?.(event, effect)
+      if (!config.shadow) event.effect = "allow"
+      return
+    }
     // An escalated request is reviewed as an ask: the verdict then settles it like any other ask.
     const before: PermissionEffect = outside > 0 ? "ask" : original
     const required = event.metadata?.required === true

@@ -87,7 +87,7 @@ export interface RuntimeContext {
       default(): { directory?: string; workspaceID?: string }
     }
   }
-  location?: { directory?: string; workspaceID?: string; worktree?: string; project?: { directory?: string } }
+  location?: { directory?: string; workspaceID?: string; worktree?: string; project?: { id?: string; directory?: string } }
   // Which OpenCode instruction-file discovery the reviewer mirrors. Unset = 1.x.
   instructionLayout?: "v1" | "v2"
   showToast?(input: {

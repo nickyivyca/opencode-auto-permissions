@@ -22769,15 +22769,140 @@ function expandRulePath(path, home = homedir()) {
   return path === "~" ? home : path.startsWith("~/") ? `${home}${path.slice(1)}` : path;
 }
 
-// src/diagnostics.ts
-import { mkdir, open, readFile, writeFile } from "fs/promises";
+// src/trusted-paths.ts
+import { readFile } from "fs/promises";
 import { homedir as homedir2 } from "os";
-import { dirname, join as join2 } from "path";
+import { join as join2, posix } from "path";
+var TRUSTED_PATHS_FILE = "trusted-paths.json";
+function createTrustedPaths(options2) {
+  const windows = (options2.platform ?? process.platform) === "win32";
+  const home = options2.home ?? homedir2();
+  const loadFile = async (path) => {
+    let text;
+    try {
+      text = await readFile(path, "utf8");
+    } catch (error) {
+      return error.code === "ENOENT" ? [] : "invalid";
+    }
+    try {
+      return parseTrustedList(JSON.parse(text), home);
+    } catch {
+      return "invalid";
+    }
+  };
+  return {
+    async check(resources, projectID) {
+      if (resources.length === 0)
+        return { trusted: false };
+      const lists = [
+        { source: "options", rules: options2.rules },
+        { source: "global", rules: await loadFile(join2(options2.globalConfigDir, TRUSTED_PATHS_FILE)) }
+      ];
+      if (projectID && isSafeProjectID(projectID)) {
+        lists.push({
+          source: "project",
+          rules: await loadFile(join2(options2.globalConfigDir, "project", projectID, TRUSTED_PATHS_FILE))
+        });
+      }
+      const entries3 = [];
+      for (const list of lists) {
+        if (list.rules === "invalid")
+          return { trusted: false, invalid: list.source };
+        list.rules.forEach((rule, index2) => {
+          const pattern = normalisePath(rule.path, windows, false);
+          if (pattern !== undefined)
+            entries3.push({ pattern, effect: rule.effect, label: `${list.source}:${index2}` });
+        });
+      }
+      const matches = new Set;
+      for (const resource of resources) {
+        const directory = resourceDirectory(resource, windows);
+        if (directory === undefined)
+          return { trusted: false };
+        let last;
+        for (const entry of entries3)
+          if (covers(entry.pattern, directory))
+            last = entry;
+        if (!last || last.effect !== "allow")
+          return { trusted: false };
+        matches.add(last.label);
+      }
+      return { trusted: true, match: { matches: [...matches] } };
+    }
+  };
+}
+function parseTrustedList(value3, home = homedir2()) {
+  const list = Array.isArray(value3) ? value3 : isRecord(value3) && Array.isArray(value3.paths) ? value3.paths : undefined;
+  if (!list)
+    throw new Error('A trusted-paths list must be a list of { "path": string, "effect": "allow" | "ask" }');
+  return list.map((rule) => parseTrustedRule(rule, home));
+}
+function parseTrustedRule(rule, home = homedir2()) {
+  const invalid2 = () => new Error('A trusted-paths entry must be { "path": absolute or ~ path, "effect": "allow" | "ask" }');
+  if (!isRecord(rule))
+    throw invalid2();
+  const { path, effect: effect2 } = rule;
+  if (typeof path !== "string" || !path.trim() || effect2 !== "allow" && effect2 !== "ask")
+    throw invalid2();
+  const expanded = expandRulePath(path.trim(), home);
+  if (!isAbsoluteText(expanded.replaceAll("\\", "/")))
+    throw invalid2();
+  return { path: expanded, effect: effect2 };
+}
+function resourceDirectory(resource, windows) {
+  return normalisePath(resource, windows, true);
+}
+function normalisePath(raw, windows, stripContents) {
+  if (/^[^/\\:]{2,}:/.test(raw))
+    return;
+  let value3 = windows ? raw.replaceAll("\\", "/") : raw;
+  if (!isAbsoluteText(value3))
+    return;
+  if (/^[A-Za-z]:\//.test(value3) && !windows)
+    return;
+  if (stripContents && value3.endsWith("/*"))
+    value3 = value3.slice(0, -2);
+  let prefix = "";
+  if (windows && value3.startsWith("//")) {
+    prefix = "/";
+    value3 = value3.slice(1);
+  } else if (/^[A-Za-z]:\//.test(value3)) {
+    prefix = value3.slice(0, 2);
+    value3 = value3.slice(2);
+  }
+  let normalised = posix.normalize(value3);
+  if (normalised.length > 1 && normalised.endsWith("/"))
+    normalised = normalised.slice(0, -1);
+  const result3 = prefix + normalised;
+  return windows ? result3.toLowerCase() : result3;
+}
+function isAbsoluteText(value3) {
+  return value3.startsWith("/") || /^[A-Za-z]:\//.test(value3);
+}
+function covers(pattern, directory) {
+  if (!/[*?]/.test(pattern)) {
+    return directory === pattern || directory.startsWith(pattern.endsWith("/") ? pattern : `${pattern}/`);
+  }
+  if (wildcard(pattern, directory) || wildcard(pattern, `${directory}/`))
+    return true;
+  return pattern.endsWith("/*") && wildcard(pattern.slice(0, -2), directory);
+}
+function isSafeProjectID(id2) {
+  return /^[A-Za-z0-9_.-]+$/.test(id2) && id2 !== "." && id2 !== "..";
+}
+function isRecord(value3) {
+  return typeof value3 === "object" && value3 !== null && !Array.isArray(value3);
+}
+
+// src/diagnostics.ts
+import { mkdir, open, readFile as readFile2, writeFile } from "fs/promises";
+import { homedir as homedir3 } from "os";
+import { dirname, join as join3 } from "path";
 var MAX_RECORDS = 100;
 var queues = new Map;
 function defaultDiagnosticsPath() {
-  const stateRoot = process.env.XDG_STATE_HOME ?? join2(homedir2(), ".local", "state");
-  return join2(stateRoot, "opencode", "auto-permissions", "decisions.jsonl");
+  const stateRoot = process.env.XDG_STATE_HOME ?? join3(homedir3(), ".local", "state");
+  return join3(stateRoot, "opencode", "auto-permissions", "decisions.jsonl");
 }
 function writeDiagnostic(path, record2) {
   if (!path)
@@ -22851,7 +22976,7 @@ async function appendBounded(path, record2) {
   await mkdir(dirname(path), { recursive: true });
   const line = JSON.stringify(record2) + `
 `;
-  const existing = await readFile(path, "utf8").catch((error) => {
+  const existing = await readFile2(path, "utf8").catch((error) => {
     if (error.code === "ENOENT")
       return "";
     throw error;
@@ -22876,11 +23001,11 @@ async function appendBounded(path, record2) {
 
 // src/usage.ts
 import { appendFile, mkdir as mkdir2 } from "fs/promises";
-import { homedir as homedir3 } from "os";
-import { dirname as dirname2, join as join3 } from "path";
+import { homedir as homedir4 } from "os";
+import { dirname as dirname2, join as join4 } from "path";
 function defaultUsagePath() {
-  const stateRoot = process.env.XDG_STATE_HOME ?? join3(homedir3(), ".local", "state");
-  return join3(stateRoot, "opencode", "auto-permissions", "usage.jsonl");
+  const stateRoot = process.env.XDG_STATE_HOME ?? join4(homedir4(), ".local", "state");
+  return join4(stateRoot, "opencode", "auto-permissions", "usage.jsonl");
 }
 function writeUsage(path, record2) {
   if (!path)
@@ -22919,7 +23044,8 @@ function parseConfig(options2) {
     reviewAllowed: parseBoolean(options2.reviewAllowed, "reviewAllowed"),
     globalConfigDir: parseOptionalPath(options2.globalConfigDir, "globalConfigDir"),
     outsidePaths: parseOutsidePaths(options2.outsidePaths),
-    reviewPath: parseReviewPath(options2.reviewPath)
+    reviewPath: parseReviewPath(options2.reviewPath),
+    trustedPaths: parseTrustedPaths(options2.trustedPaths)
   };
 }
 function parseOutsidePaths(value3) {
@@ -22936,6 +23062,20 @@ function parseOutsidePaths(value3) {
       throw invalid2();
     return { path: expandRulePath(path.trim()), effect: effect2 };
   });
+}
+function parseTrustedPaths(value3) {
+  if (value3 === undefined || value3 === false)
+    return;
+  if (value3 === true)
+    return [];
+  if (!Array.isArray(value3)) {
+    throw new Error('Auto Permissions trustedPaths must be true, false, or a list of { "path": string, "effect": "allow" | "ask" }');
+  }
+  try {
+    return value3.map((rule) => parseTrustedRule(rule));
+  } catch (error) {
+    throw new Error(`Auto Permissions trustedPaths: ${error.message}`);
+  }
 }
 function parseReviewPath(value3) {
   if (value3 === undefined)
@@ -23053,7 +23193,7 @@ function sameLocation(left, right) {
 }
 var MAX_TOOL_CONDITIONS = 8000;
 function toolConditions(metadata) {
-  if (!isRecord(metadata) || typeof metadata.review !== "string")
+  if (!isRecord2(metadata) || typeof metadata.review !== "string")
     return;
   const text = metadata.review.trim();
   if (!text)
@@ -23062,7 +23202,7 @@ function toolConditions(metadata) {
 [truncated]` : text;
 }
 function normalizeAskedEvent(event) {
-  if (!isRecord(event))
+  if (!isRecord2(event))
     return null;
   const data = payload(event);
   if (event.type === "permission.v2.asked" || event.type === "permission.asked" && validRequest(data, "action", "resources")) {
@@ -23076,7 +23216,7 @@ function normalizeAskedEvent(event) {
       always: stringArray(data.always ?? data.save),
       ...normalizeTool(data.source) ? { source: normalizeTool(data.source) } : {},
       ...toolConditions(data.metadata) ? { toolConditions: toolConditions(data.metadata) } : {},
-      ...isRecord(data.metadata) && data.metadata.required === true ? { required: true } : {},
+      ...isRecord2(data.metadata) && data.metadata.required === true ? { required: true } : {},
       protocol: "v2"
     };
   }
@@ -23101,11 +23241,11 @@ function normalizeAskedEvent(event) {
   };
 }
 function normalizeRepliedEvent(event) {
-  if (!isRecord(event) || !["permission.v2.replied", "permission.replied"].includes(String(event.type)))
+  if (!isRecord2(event) || !["permission.v2.replied", "permission.replied"].includes(String(event.type)))
     return null;
   const data = payload(event);
   const requestID = data?.requestID ?? data?.permissionID;
-  if (!isRecord(data) || typeof data.sessionID !== "string" || typeof requestID !== "string")
+  if (!isRecord2(data) || typeof data.sessionID !== "string" || typeof requestID !== "string")
     return null;
   return { sessionID: data.sessionID, requestID };
 }
@@ -23148,7 +23288,7 @@ function labelMessages(messages, source) {
 function latestUserModel(messages) {
   for (let index2 = messages.length - 1;index2 >= 0; index2--) {
     const message = messages[index2];
-    if (!isRecord(message))
+    if (!isRecord2(message))
       continue;
     const model = messageModel(message);
     if (model)
@@ -23157,11 +23297,11 @@ function latestUserModel(messages) {
   return;
 }
 function messageModel(message) {
-  const info = isRecord(message.info) ? message.info : message;
+  const info = isRecord2(message.info) ? message.info : message;
   const role = info.role ?? message.type;
   if (role !== "user" && role !== "assistant")
     return;
-  const raw = isRecord(info.model) ? info.model : undefined;
+  const raw = isRecord2(info.model) ? info.model : undefined;
   if (!raw)
     return;
   const providerID = raw.providerID;
@@ -23177,16 +23317,16 @@ async function isRequestPending(context3, request3) {
 }
 function findToolInput(context3, sessionID, messageID, callID) {
   const message = context3.data.session.message.get(sessionID, messageID);
-  if (!isRecord(message))
+  if (!isRecord2(message))
     return;
   if (message.type === "assistant" && Array.isArray(message.content)) {
-    const tool = message.content.find((item) => isRecord(item) && item.type === "tool" && (item.id === callID || item.callID === callID));
-    if (isRecord(tool) && isRecord(tool.state))
+    const tool = message.content.find((item) => isRecord2(item) && item.type === "tool" && (item.id === callID || item.callID === callID));
+    if (isRecord2(tool) && isRecord2(tool.state))
       return tool.state.input;
   }
-  if (isRecord(message.info) && message.info.role === "assistant" && Array.isArray(message.parts)) {
-    const tool = message.parts.find((part) => isRecord(part) && part.type === "tool" && (part.callID === callID || part.id === callID));
-    if (isRecord(tool) && isRecord(tool.state))
+  if (isRecord2(message.info) && message.info.role === "assistant" && Array.isArray(message.parts)) {
+    const tool = message.parts.find((part) => isRecord2(part) && part.type === "tool" && (part.callID === callID || part.id === callID));
+    if (isRecord2(tool) && isRecord2(tool.state))
       return tool.state.input;
   }
   return;
@@ -23194,17 +23334,17 @@ function findToolInput(context3, sessionID, messageID, callID) {
 function directory(context3) {
   return context3.location?.directory ?? context3.data.location?.default().directory;
 }
-function isRecord(value3) {
+function isRecord2(value3) {
   return typeof value3 === "object" && value3 !== null && !Array.isArray(value3);
 }
 function payload(event) {
-  return isRecord(event.data) ? event.data : isRecord(event.properties) ? event.properties : null;
+  return isRecord2(event.data) ? event.data : isRecord2(event.properties) ? event.properties : null;
 }
 function validRequest(data, actionKey, resourcesKey) {
   return Boolean(data && typeof data.id === "string" && typeof data.sessionID === "string" && typeof data[actionKey] === "string" && Array.isArray(data[resourcesKey]) && data[resourcesKey].every((item) => typeof item === "string"));
 }
 function normalizeTool(value3) {
-  if (!isRecord(value3) || value3.type !== undefined && value3.type !== "tool" || typeof value3.messageID !== "string") {
+  if (!isRecord2(value3) || value3.type !== undefined && value3.type !== "tool" || typeof value3.messageID !== "string") {
     return;
   }
   const callID = typeof value3.callID === "string" ? value3.callID : value3.id;
@@ -23214,14 +23354,14 @@ function stringArray(value3) {
   return Array.isArray(value3) ? value3.filter((item) => typeof item === "string") : [];
 }
 function userText(message) {
-  if (!isRecord(message))
+  if (!isRecord2(message))
     return;
   if (message.type === "user" && typeof message.text === "string") {
     return isPluginContinuation(message.text) ? undefined : message.text;
   }
-  if (!isRecord(message.info) || message.info.role !== "user" || !Array.isArray(message.parts))
+  if (!isRecord2(message.info) || message.info.role !== "user" || !Array.isArray(message.parts))
     return;
-  const text = message.parts.filter((part) => isRecord(part) && part.type === "text" && typeof part.text === "string" && part.synthetic !== true && part.ignored !== true).map((part) => part.text).join(`
+  const text = message.parts.filter((part) => isRecord2(part) && part.type === "text" && typeof part.text === "string" && part.synthetic !== true && part.ignored !== true).map((part) => part.text).join(`
 `);
   return text && !isPluginContinuation(text) ? text : undefined;
 }
@@ -23273,6 +23413,32 @@ function shouldReview(event, config) {
 function evaluationBudgetMs(config) {
   return config.timeoutMs * 2 + 15000;
 }
+async function trustedPathSettlement(request3, config, trusted, projectID) {
+  if (!trusted || request3.action !== "external_directory" || request3.required || config.mode !== "may-allow") {
+    return;
+  }
+  const result3 = await trusted.check(request3.resources, projectID);
+  if (!result3.trusted) {
+    if (result3.invalid) {
+      writeDiagnostic(config.diagnosticsPath, {
+        timestamp: new Date().toISOString(),
+        event: "trusted_paths_invalid",
+        requestID: request3.id,
+        sessionID: request3.sessionID,
+        trustedPathList: result3.invalid
+      });
+    }
+    return;
+  }
+  return {
+    decision: {
+      kind: "allow",
+      reasonCode: "trusted_path",
+      reason: "Every folder in this request is inside a trusted path."
+    },
+    matches: result3.match.matches
+  };
+}
 function outsidePathCount(event, config, location) {
   if (!config.outsidePaths || event.effect !== "allow")
     return 0;
@@ -23284,7 +23450,7 @@ function outsidePathCount(event, config, location) {
   const roots = [cwd, ...location?.project?.directory ? [location.project.directory] : []];
   return event.resources.reduce((count, command) => count + outsidePaths(command, { roots, rules: config.outsidePaths }, cwd).length, 0);
 }
-function installEvaluateHook(permission, decider, config, location, onSettled) {
+function installEvaluateHook(permission, decider, config, location, onSettled, trusted) {
   return permission.hook("evaluate", async (event) => {
     if (event.agent === REVIEWER_AGENT_ID)
       return;
@@ -23295,6 +23461,34 @@ function installEvaluateHook(permission, decider, config, location, onSettled) {
     if (!request3)
       return;
     const original = event.effect;
+    const trustedStart = performance.now();
+    const settlement = await trustedPathSettlement({ ...request3, required: event.metadata?.required === true }, config, trusted, location?.project?.id);
+    if (settlement) {
+      const effect2 = config.shadow ? original : "allow";
+      writeDiagnostic(config.diagnosticsPath, {
+        timestamp: new Date().toISOString(),
+        event: "decision",
+        requestID: request3.id,
+        sessionID: request3.sessionID,
+        protocol: "v2-evaluate",
+        action: request3.action,
+        resourceCount: request3.resources.length,
+        elapsedMs: Math.round(performance.now() - trustedStart),
+        mode: config.mode,
+        effectBefore: original,
+        effectAfter: effect2,
+        shadow: config.shadow,
+        source: "trusted_path",
+        decision: settlement.decision.kind,
+        reasonCode: settlement.decision.reasonCode,
+        reason: settlement.decision.reason,
+        trustedPathMatches: settlement.matches
+      });
+      onSettled?.(event, effect2);
+      if (!config.shadow)
+        event.effect = "allow";
+      return;
+    }
     const before = outside > 0 ? "ask" : original;
     const required3 = event.metadata?.required === true;
     const startedAt = performance.now();
@@ -23378,13 +23572,13 @@ function installEvaluateHook(permission, decider, config, location, onSettled) {
 import { randomUUID as randomUUID2 } from "crypto";
 import { mkdir as mkdir3 } from "fs/promises";
 import { tmpdir } from "os";
-import { join as join4 } from "path";
+import { join as join5 } from "path";
 var REVIEWER_PERMISSIONS = [
   { permission: "*", pattern: "*", action: "deny" },
   { permission: "StructuredOutput", pattern: "*", action: "allow" }
 ];
-var REVIEWER_DIRECTORY = join4(tmpdir(), "opencode-auto-permissions", "reviewer");
-var REVIEWER_READ_DISABLED = join4(REVIEWER_DIRECTORY, `.read-disabled-${randomUUID2()}`, "*");
+var REVIEWER_DIRECTORY = join5(tmpdir(), "opencode-auto-permissions", "reviewer");
+var REVIEWER_READ_DISABLED = join5(REVIEWER_DIRECTORY, `.read-disabled-${randomUUID2()}`, "*");
 var REVIEWER_SESSION_TITLE = "Auto Permissions review";
 function isOpenCodeProvider(model) {
   return model.providerID === "opencode";
@@ -23471,7 +23665,7 @@ class OpenCodeClientAdapter {
         permission: reviewerPermissions(input.model)
       };
       const created = unwrapData(await session.create(createInput, { signal: input.signal }));
-      if (!isRecord2(created) || typeof created.id !== "string") {
+      if (!isRecord3(created) || typeof created.id !== "string") {
         throw new Error("OpenCode failed to create a reviewer session");
       }
       sessionID = created.id;
@@ -23562,7 +23756,7 @@ Example: {"decision":"allow","reasonCode":"authorized_action","reason":"The acti
           body: { reply: input.reply, message: input.message },
           headers: { "Content-Type": "application/json" }
         })).catch((error) => ({ error }));
-        if (!isRecord2(result4) || result4.error === undefined)
+        if (!isRecord3(result4) || result4.error === undefined)
           return "replied_with_reason";
       }
       const legacy = this.client.permission;
@@ -23600,14 +23794,14 @@ Example: {"decision":"allow","reasonCode":"authorized_action","reason":"The acti
         location: { directory: REVIEWER_DIRECTORY },
         permissions: reviewerSessionPermissions(input.model)
       }, { signal: input.signal }));
-      if (!isRecord2(session) || typeof session.id !== "string")
+      if (!isRecord3(session) || typeof session.id !== "string")
         throw new Error("OpenCode failed to create a reviewer session");
       sessionID = session.id;
       const strictPrompt = `${input.prompt}
 
 Return only one JSON object without Markdown fences with exactly these keys: "decision" (${decisionChoices(input.ask)}), "reasonCode" (lower_snake_case), and "reason" (one sentence).`;
       const result3 = unwrapData(await this.client.session.generate({ sessionID, prompt: strictPrompt }, { signal: input.signal }));
-      if (!isRecord2(result3) || typeof result3.text !== "string")
+      if (!isRecord3(result3) || typeof result3.text !== "string")
         throw new Error("OpenCode reviewer returned no text output");
       return JSON.parse(result3.text);
     } finally {
@@ -23620,32 +23814,32 @@ Return only one JSON object without Markdown fences with exactly these keys: "de
   }
 }
 function assistantStructured(value3) {
-  if (!isRecord2(value3))
+  if (!isRecord3(value3))
     throw new Error("OpenCode reviewer returned an invalid response");
-  if (isRecord2(value3.info) && value3.info.error)
+  if (isRecord3(value3.info) && value3.info.error)
     throw value3.info.error;
-  if (!isRecord2(value3.info) || !("structured" in value3.info)) {
+  if (!isRecord3(value3.info) || !("structured" in value3.info)) {
     throw new Error("OpenCode reviewer returned no structured output");
   }
   return value3.info.structured;
 }
 function assistantText(value3) {
-  if (!isRecord2(value3))
+  if (!isRecord3(value3))
     throw new Error("OpenCode reviewer returned an invalid response");
-  if (isRecord2(value3.info) && value3.info.error)
+  if (isRecord3(value3.info) && value3.info.error)
     throw value3.info.error;
   if (!Array.isArray(value3.parts))
     throw new Error("OpenCode reviewer returned no text output");
-  const text = value3.parts.filter((part) => isRecord2(part) && part.type === "text").map((part) => part.text).filter((part) => typeof part === "string").join("").trim();
+  const text = value3.parts.filter((part) => isRecord3(part) && part.type === "text").map((part) => part.text).filter((part) => typeof part === "string").join("").trim();
   if (!text)
     throw new Error("OpenCode reviewer returned no text output");
   return text;
 }
 function reportTokens(value3, onTokens) {
-  if (!onTokens || !isRecord2(value3) || !isRecord2(value3.info))
+  if (!onTokens || !isRecord3(value3) || !isRecord3(value3.info))
     return;
   const tokens = value3.info.tokens;
-  if (!isRecord2(tokens) || !isRecord2(tokens.cache))
+  if (!isRecord3(tokens) || !isRecord3(tokens.cache))
     return;
   const { input, output, reasoning } = tokens;
   const { read, write } = tokens.cache;
@@ -23657,11 +23851,11 @@ function sumUsage(messages) {
   const usage = { turns: 0, tokens: { input: 0, output: 0, reasoning: 0, cache: { read: 0, write: 0 } } };
   let cost;
   for (const message of messages) {
-    const info = isRecord2(message) && isRecord2(message.info) ? message.info : message;
-    if (!isRecord2(info) || info.role !== "assistant" || !isRecord2(info.tokens))
+    const info = isRecord3(message) && isRecord3(message.info) ? message.info : message;
+    if (!isRecord3(info) || info.role !== "assistant" || !isRecord3(info.tokens))
       continue;
     const tokens = info.tokens;
-    const cache = isRecord2(tokens.cache) ? tokens.cache : {};
+    const cache = isRecord3(tokens.cache) ? tokens.cache : {};
     usage.turns++;
     usage.tokens.input += count(tokens.input);
     usage.tokens.output += count(tokens.output);
@@ -23679,7 +23873,7 @@ function count(value3) {
   return typeof value3 === "number" && Number.isFinite(value3) ? value3 : 0;
 }
 function isStructuredOutputError(error) {
-  if (!isRecord2(error))
+  if (!isRecord3(error))
     return false;
   if (error.name === "StructuredOutputError" || error._tag === "StructuredOutputError")
     return true;
@@ -23691,19 +23885,19 @@ function unwrapData(result3) {
   throwForResultError(result3);
   let value3 = result3;
   for (let depth = 0;depth < 3; depth++) {
-    if (!isRecord2(value3) || !("data" in value3))
+    if (!isRecord3(value3) || !("data" in value3))
       break;
     value3 = value3.data;
   }
   return value3;
 }
 function throwForResultError(result3) {
-  if (!isRecord2(result3) || !("error" in result3) || result3.error === undefined)
+  if (!isRecord3(result3) || !("error" in result3) || result3.error === undefined)
     return;
   throw result3.error;
 }
 function isNotFound(error) {
-  if (!isRecord2(error))
+  if (!isRecord3(error))
     return false;
   const status = error.status ?? Reflect.get(error, "statusCode");
   if (status === 404)
@@ -23714,7 +23908,7 @@ function isNotFound(error) {
 function abortError(reason) {
   return new DOMException(typeof reason === "string" ? reason : "Review aborted", "AbortError");
 }
-function isRecord2(value3) {
+function isRecord3(value3) {
   return typeof value3 === "object" && value3 !== null && !Array.isArray(value3);
 }
 
@@ -23770,9 +23964,9 @@ function installEscalationHook(permission, config, location) {
 }
 
 // src/instructions.ts
-import { readFile as readFile2, stat } from "fs/promises";
+import { readFile as readFile3, stat } from "fs/promises";
 import { homedir as osHomedir } from "os";
-import { dirname as dirname3, isAbsolute as isAbsolute2, join as join5, relative as relative2, resolve as resolve3 } from "path";
+import { dirname as dirname3, isAbsolute as isAbsolute2, join as join6, relative as relative2, resolve as resolve3 } from "path";
 var OPENING_TAG = "<instruction_file";
 var CLOSING_TAG = "</instruction_file>";
 async function discoverInstructionPaths(location, environment = {}) {
@@ -23782,8 +23976,8 @@ async function discoverInstructionPaths(location, environment = {}) {
   const configDirectory = globalConfigDirectory(env, home, environment.globalConfigDir);
   const paths = new Set;
   const globalFiles = [
-    join5(configDirectory, "AGENTS.md"),
-    ...disableClaudeCode ? [] : [join5(env.OPENCODE_TEST_HOME ?? home, ".claude", "CLAUDE.md")]
+    join6(configDirectory, "AGENTS.md"),
+    ...disableClaudeCode ? [] : [join6(env.OPENCODE_TEST_HOME ?? home, ".claude", "CLAUDE.md")]
   ];
   for (const file of globalFiles) {
     if (await exists2(file)) {
@@ -23811,7 +24005,7 @@ async function discoverInstructionPathsV2(location, environment = {}) {
   const project = !truthy(env.OPENCODE_CONFIG_PROJECT_DISABLE ?? env.OPENCODE_DISABLE_PROJECT_CONFIG);
   const configDirectory = globalConfigDirectory(env, home, environment.globalConfigDir);
   const paths = new Set;
-  const globalFiles = [join5(configDirectory, "AGENTS.md"), ...claude ? [join5(home, ".claude", "CLAUDE.md")] : []];
+  const globalFiles = [join6(configDirectory, "AGENTS.md"), ...claude ? [join6(home, ".claude", "CLAUDE.md")] : []];
   for (const file of globalFiles) {
     if (await exists2(file)) {
       paths.add(resolve3(file));
@@ -23825,7 +24019,7 @@ async function discoverInstructionPathsV2(location, environment = {}) {
     const names = claude ? ["AGENTS.md", "CLAUDE.md"] : ["AGENTS.md"];
     for (const directory2 of ancestors(start, stop)) {
       for (const name of names) {
-        const file = join5(directory2, name);
+        const file = join6(directory2, name);
         if (await exists2(file)) {
           paths.add(resolve3(file));
           break;
@@ -23835,8 +24029,8 @@ async function discoverInstructionPathsV2(location, environment = {}) {
   }
   return [...paths];
 }
-function globalConfigDirectory(env, home, override) {
-  return override ?? env.OPENCODE_CONFIG_DIR ?? join5(env.XDG_CONFIG_HOME || join5(home, ".config"), "opencode");
+function globalConfigDirectory(env = process.env, home = osHomedir(), override = undefined) {
+  return override ?? env.OPENCODE_CONFIG_DIR ?? join6(env.XDG_CONFIG_HOME || join6(home, ".config"), "opencode");
 }
 function ancestors(start, stop) {
   const dirs = [];
@@ -23861,7 +24055,7 @@ function explicitInstructionPaths(paths, directory2, environment = {}) {
   const home = env.OPENCODE_TEST_HOME ?? environment.homedir ?? osHomedir();
   return paths.flatMap((path) => {
     if (path.startsWith("~/"))
-      return [join5(home, path.slice(2))];
+      return [join6(home, path.slice(2))];
     if (isAbsolute2(path))
       return [resolve3(path)];
     return directory2 ? [resolve3(directory2, path)] : [];
@@ -23869,7 +24063,7 @@ function explicitInstructionPaths(paths, directory2, environment = {}) {
 }
 async function readInstructionFiles(paths, onMissing) {
   const files = await Promise.all(paths.map(async (path) => {
-    const content = await readFile2(path, "utf8").catch(() => {
+    const content = await readFile3(path, "utf8").catch(() => {
       return;
     });
     if (content === undefined)
@@ -23907,7 +24101,7 @@ async function findUp(target, start, stop) {
   const result3 = [];
   let current = start;
   while (true) {
-    const search = join5(current, target);
+    const search = join6(current, target);
     if (await exists2(search))
       result3.push(search);
     if (stop === current)
@@ -24042,7 +24236,7 @@ var KEYS = ["decision", "reason", "reasonCode"];
 var REASON_CODE = /^[a-z][a-z0-9_]{0,63}$/;
 var MAX_REASON_LENGTH = 240;
 function parseDecision(value3, options2 = {}) {
-  if (!isRecord3(value3))
+  if (!isRecord4(value3))
     return null;
   if (Object.keys(value3).sort().join(",") !== KEYS.join(","))
     return null;
@@ -24057,7 +24251,7 @@ function parseDecision(value3, options2 = {}) {
     return null;
   return { kind: decision, reasonCode, reason: reason.slice(0, MAX_REASON_LENGTH) };
 }
-function isRecord3(value3) {
+function isRecord4(value3) {
   return typeof value3 === "object" && value3 !== null && !Array.isArray(value3);
 }
 
@@ -24189,23 +24383,25 @@ function installReviewer(context3, overrides = {}) {
   };
 }
 async function reviewAndReply(context3, client, config, decider, request3, parentSignal, overrides, startedAt, prior) {
-  const outcome = prior ?? await decider.decide(request3, parentSignal);
+  const trusted = prior ? undefined : await trustedPathSettlement({ ...request3, required: request3.required === true }, config, overrides.trusted?.paths, overrides.trusted?.projectID);
+  const outcome = prior ?? (trusted ? { decision: trusted.decision, source: "trusted_path" } : undefined) ?? await decider.decide(request3, parentSignal);
   if (!outcome || parentSignal.aborted)
     return;
   const { decision, source } = outcome;
   const input = outcome.input;
+  const extra = trusted ? { trustedPathMatches: trusted.matches } : undefined;
   overrides.onDecision?.(request3, decision, config.shadow);
   if (config.shadow) {
-    writeDecision(config, request3, startedAt, decision, source);
+    writeDecision(config, request3, startedAt, decision, source, undefined, undefined, extra);
     return;
   }
   if (decision.kind === "ask") {
     context3.showToast?.({ title: "Needs your approval", message: decision.reason, variant: "info", duration: 8000 });
-    writeDecision(config, request3, startedAt, decision, source, "manual");
+    writeDecision(config, request3, startedAt, decision, source, "manual", undefined, extra);
     return;
   }
   if ((decision.kind === "allow" || decision.kind === "allow_session") && config.mode === "escalate-only") {
-    writeDecision(config, request3, startedAt, decision, source, "manual");
+    writeDecision(config, request3, startedAt, decision, source, "manual", undefined, extra);
     return;
   }
   const pending = await isRequestPending(context3, request3);
@@ -24219,7 +24415,7 @@ async function reviewAndReply(context3, client, config, decider, request3, paren
       reply,
       protocol: request3.protocol
     });
-    writeDecision(config, request3, startedAt, decision, source, result4, reply === "always" ? "session" : "once");
+    writeDecision(config, request3, startedAt, decision, source, result4, reply === "always" ? "session" : "once", extra);
     return;
   }
   const result3 = await client.reply({
@@ -24230,7 +24426,7 @@ async function reviewAndReply(context3, client, config, decider, request3, paren
     protocol: request3.protocol
   });
   context3.showToast?.({ title: "Blocked", message: decision.reason, variant: "warning", duration: 4000 });
-  writeDecision(config, request3, startedAt, decision, source, result3);
+  writeDecision(config, request3, startedAt, decision, source, result3, undefined, extra);
   if (result3 === "replied")
     context3.resumeAfterDenial?.(request3.sessionID, decision.reason, "denied");
 }
@@ -24312,8 +24508,9 @@ function isBroadPattern(pattern) {
 function isSensitiveTarget(value3) {
   return /(?:^|[\\/])(?:\.ssh|\.aws|\.gnupg|Keychains?|credentials?|tokens?)(?:[\\/]|$)|(?:^|[\\/])\.env(?:\.|$)/i.test(value3);
 }
-function writeDecision(config, request3, startedAt, decision, source, replyResult, approvalScope) {
+function writeDecision(config, request3, startedAt, decision, source, replyResult, approvalScope, extra) {
   writeDiagnostic(config.diagnosticsPath, {
+    ...extra,
     timestamp: new Date().toISOString(),
     requestID: request3.id,
     sessionID: request3.sessionID,
@@ -24590,7 +24787,7 @@ function createStableRuntime(injectedClient, options2, directory2, worktree) {
       let session = sessions.get(current);
       if (!session) {
         const result3 = unwrap(await client.session.get({ path: { id: current }, query: { directory: directory2 } }));
-        if (!isRecord4(result3) || typeof result3.id !== "string")
+        if (!isRecord5(result3) || typeof result3.id !== "string")
           return sessionID;
         session = {
           id: result3.id,
@@ -24692,7 +24889,7 @@ function createStableRuntime(injectedClient, options2, directory2, worktree) {
       if (typeof client.global?.health !== "function")
         return;
       const result3 = unwrap(await client.global.health());
-      return isRecord4(result3) && typeof result3.version === "string" ? result3.version : undefined;
+      return isRecord5(result3) && typeof result3.version === "string" ? result3.version : undefined;
     },
     emit(event) {
       const asked = normalizeAskedEvent(event);
@@ -24721,13 +24918,13 @@ function createStableRuntime(injectedClient, options2, directory2, worktree) {
 function latestUserRouting(messages) {
   for (let index2 = messages.length - 1;index2 >= 0; index2--) {
     const message = messages[index2];
-    if (!isRecord4(message))
+    if (!isRecord5(message))
       continue;
-    const info = isRecord4(message.info) ? message.info : message;
+    const info = isRecord5(message.info) ? message.info : message;
     if (info.role !== "user")
       continue;
     const agent = typeof info.agent === "string" ? info.agent : undefined;
-    const modelValue = isRecord4(info.model) ? info.model : undefined;
+    const modelValue = isRecord5(info.model) ? info.model : undefined;
     const providerID = modelValue?.providerID;
     const modelID = modelValue?.modelID ?? modelValue?.id;
     const model = typeof providerID === "string" && typeof modelID === "string" ? { providerID, modelID } : undefined;
@@ -24748,7 +24945,7 @@ async function waitForIdle(client, sessionID, directory2, signal) {
   const deadline = Date.now() + RESUME_WAIT_MS;
   while (!signal.aborted && Date.now() < deadline) {
     const statuses = unwrap(await client.session.status({ query: { directory: directory2 } }));
-    if (!isRecord4(statuses) || !isRecord4(statuses[sessionID]) || statuses[sessionID].type === "idle")
+    if (!isRecord5(statuses) || !isRecord5(statuses[sessionID]) || statuses[sessionID].type === "idle")
       return true;
     await delay3(RESUME_POLL_MS, signal);
   }
@@ -24788,7 +24985,7 @@ function protocolForVersion(version) {
   return major >= 2 ? "v2" : "stable";
 }
 function compatibleClient(value3) {
-  if (isRecord4(value3))
+  if (isRecord5(value3))
     return value3;
   throw new Error("OpenCode compatible authenticated client is unavailable");
 }
@@ -24796,18 +24993,18 @@ function unwrap(result3) {
   if (result3?.error)
     throw result3.error;
   let value3 = result3?.data ?? result3;
-  if (isRecord4(value3) && "data" in value3)
+  if (isRecord5(value3) && "data" in value3)
     value3 = value3.data;
   return value3;
 }
 function messageIDOf(value3) {
-  if (!isRecord4(value3))
+  if (!isRecord5(value3))
     return;
   if (typeof value3.id === "string")
     return value3.id;
-  return isRecord4(value3.info) && typeof value3.info.id === "string" ? value3.info.id : undefined;
+  return isRecord5(value3.info) && typeof value3.info.id === "string" ? value3.info.id : undefined;
 }
-function isRecord4(value3) {
+function isRecord5(value3) {
   return typeof value3 === "object" && value3 !== null && !Array.isArray(value3);
 }
 
@@ -24841,12 +25038,13 @@ var v2Plugin = exports_plugin.define({
     let cleanup;
     const canEvaluate = supportsEvaluateReview(context3);
     const canReply = supportsServerV2Review(context3);
+    const trusted = trustedPathsFor(config);
     if (config.reviewPath !== "evaluate" && canReply) {
-      cleanup = await installServerReplyReviewer(context3, config, canEvaluate);
+      cleanup = await installServerReplyReviewer(context3, config, canEvaluate, trusted);
     } else if (canEvaluate) {
-      cleanup = await installServerEvaluateReviewer(context3, config);
+      cleanup = await installServerEvaluateReviewer(context3, config, trusted);
     } else if (canReply) {
-      cleanup = installServerV2Reviewer(context3, config.diagnosticsPath);
+      cleanup = installServerV2Reviewer(context3, config.diagnosticsPath, trustedOverride(context3, trusted));
     }
     if (!cleanup) {
       capOutput?.();
@@ -24874,28 +25072,40 @@ function supportsEvaluateReview(context3) {
   const value3 = context3;
   return typeof value3?.permission?.hook === "function" && typeof value3?.session?.get === "function" && typeof value3?.session?.context === "function" && typeof value3?.session?.create === "function" && typeof value3?.session?.generate === "function" && typeof value3?.session?.remove === "function";
 }
-async function installServerEvaluateReviewer(context3, config) {
+function trustedPathsFor(config) {
+  if (!config.trustedPaths)
+    return;
+  return createTrustedPaths({ rules: config.trustedPaths, globalConfigDir: globalConfigDirectory(undefined, undefined, config.globalConfigDir) });
+}
+function trustedOverride(context3, trusted) {
+  if (!trusted)
+    return {};
+  const projectID = typeof context3.location?.project?.id === "string" ? context3.location.project.id : undefined;
+  return { trusted: { paths: trusted, ...projectID ? { projectID } : {} } };
+}
+async function installServerEvaluateReviewer(context3, config, trusted) {
   const runtime = createServerRuntime(context3, config.diagnosticsPath);
   const decider = createDecider(runtime.context, config, new OpenCodeClientAdapter(context3));
   writeDiagnostic(config.diagnosticsPath, { timestamp: new Date().toISOString(), event: "plugin_started" });
-  const registration = await installEvaluateHook(context3.permission, decider, config, context3.location);
+  const registration = await installEvaluateHook(context3.permission, decider, config, context3.location, undefined, trusted);
   return () => {
     disposeRegistration(registration);
     decider.dispose();
     runtime.clear();
   };
 }
-async function installServerReplyReviewer(context3, config, canEvaluate) {
+async function installServerReplyReviewer(context3, config, canEvaluate, trusted) {
   const settled = config.reviewPath === "auto" && canEvaluate ? createSettledLedger() : undefined;
   const stopReply = installServerV2Reviewer(context3, config.diagnosticsPath, {
-    humanFallback: { budgetMs: evaluationBudgetMs(config), ...settled ? { settled } : {} }
+    humanFallback: { budgetMs: evaluationBudgetMs(config), ...settled ? { settled } : {} },
+    ...trustedOverride(context3, trusted)
   });
   let stopEvaluate;
   try {
     if (settled) {
       const runtime = createServerRuntime(context3, config.diagnosticsPath);
       const decider = createDecider(runtime.context, config, new OpenCodeClientAdapter(context3));
-      const registration = await installEvaluateHook(context3.permission, decider, config, context3.location, (event, effect2) => settled.record(evaluationKey(event), effect2));
+      const registration = await installEvaluateHook(context3.permission, decider, config, context3.location, (event, effect2) => settled.record(evaluationKey(event), effect2), trusted);
       stopEvaluate = () => {
         disposeRegistration(registration);
         decider.dispose();
@@ -24927,7 +25137,7 @@ async function installReviewerOutputCap(context3, cap) {
   return () => void disposeRegistration(registration);
 }
 async function disposeRegistration(registration) {
-  if (isRecord5(registration) && typeof registration.dispose === "function")
+  if (isRecord6(registration) && typeof registration.dispose === "function")
     await registration.dispose();
 }
 function supportsServerV2Review(context3) {
@@ -24944,12 +25154,12 @@ function createServerRuntime(context3, diagnosticsPath2) {
     if (cached3)
       return cached3;
     const fetched = unwrapServerData(await context3.session.get({ sessionID }));
-    if (!isRecord5(fetched) || typeof fetched.id !== "string")
+    if (!isRecord6(fetched) || typeof fetched.id !== "string")
       return;
     const info = {
       id: fetched.id,
       ...typeof fetched.parentID === "string" ? { parentID: fetched.parentID } : {},
-      ...isRecord5(fetched.location) ? { location: fetched.location } : {}
+      ...isRecord6(fetched.location) ? { location: fetched.location } : {}
     };
     setBounded(sessions, sessionID, info, MAX_SESSION_CACHE);
     return info;
@@ -24987,7 +25197,7 @@ function createServerRuntime(context3, diagnosticsPath2) {
         get: (sessionID) => sessions.get(sessionID),
         message: {
           list: (sessionID) => messages.get(sessionID) ?? [],
-          get: (sessionID, messageID) => (messages.get(sessionID) ?? []).find((message) => isRecord5(message) && message.id === messageID),
+          get: (sessionID, messageID) => (messages.get(sessionID) ?? []).find((message) => isRecord6(message) && message.id === messageID),
           sync: async (sessionID) => {
             const list = unwrapServerData(await context3.session.context({ sessionID }));
             const bounded2 = Array.isArray(list) ? list.slice(-MAX_MESSAGES_PER_SESSION) : [];
@@ -25076,11 +25286,11 @@ function installServerV2Reviewer(context3, diagnosticsPath2, overrides = {}) {
       for await (const event of stream) {
         if (abortController.signal.aborted)
           break;
-        if (!isRecord5(event) || typeof event.type !== "string")
+        if (!isRecord6(event) || typeof event.type !== "string")
           continue;
         if (event.type === "permission.asked") {
-          const eventLocation = isRecord5(event.location) ? event.location : undefined;
-          const sessionID = isRecord5(event.data) && typeof event.data.sessionID === "string" ? event.data.sessionID : undefined;
+          const eventLocation = isRecord6(event.location) ? event.location : undefined;
+          const sessionID = isRecord6(event.data) && typeof event.data.sessionID === "string" ? event.data.sessionID : undefined;
           const resolvedLocation = eventLocation ?? (sessionID ? (await getSession(sessionID).catch(() => {
             return;
           }))?.location : undefined);
@@ -25110,12 +25320,12 @@ function setBounded(map10, key, value3, limit) {
 }
 function unwrapServerData(result3) {
   let value3 = result3;
-  for (let depth = 0;depth < 3 && isRecord5(value3) && "data" in value3; depth++) {
+  for (let depth = 0;depth < 3 && isRecord6(value3) && "data" in value3; depth++) {
     value3 = value3.data;
   }
   return value3;
 }
-function isRecord5(value3) {
+function isRecord6(value3) {
   return typeof value3 === "object" && value3 !== null && !Array.isArray(value3);
 }
 var legacyPlugin = async (input, options2 = {}) => {

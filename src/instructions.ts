@@ -120,10 +120,10 @@ export async function discoverInstructionPathsV2(
   return [...paths]
 }
 
-function globalConfigDirectory(
-  env: Readonly<Record<string, string | undefined>>,
-  home: string,
-  override: string | undefined,
+export function globalConfigDirectory(
+  env: Readonly<Record<string, string | undefined>> = process.env,
+  home: string = osHomedir(),
+  override: string | undefined = undefined,
 ): string {
   return override ?? env.OPENCODE_CONFIG_DIR ?? join(env.XDG_CONFIG_HOME || join(home, ".config"), "opencode")
 }

@@ -9,6 +9,8 @@ import { createSettledLedger, evaluationKey, installEscalationHook } from "./rep
 import { createDecider, installReviewer, type ReviewerOverrides } from "./reviewer.ts"
 import { createStableRuntime, protocolForVersion } from "./stable.ts"
 import type { PermissionRequest, RuntimeContext } from "./types.ts"
+import { globalConfigDirectory } from "./instructions.ts"
+import { createTrustedPaths, type TrustedPaths } from "./trusted-paths.ts"
 
 const REVIEWER_DESCRIPTION = "Hidden, no-tool permission reviewer used by OpenCode Auto Permissions."
 const MAX_SESSION_CACHE = 256
@@ -39,12 +41,13 @@ const v2Plugin = V2Plugin.define({
     let cleanup: (() => void) | undefined
     const canEvaluate = supportsEvaluateReview(context)
     const canReply = supportsServerV2Review(context)
+    const trusted = trustedPathsFor(config)
     if (config.reviewPath !== "evaluate" && canReply) {
-      cleanup = await installServerReplyReviewer(context, config, canEvaluate)
+      cleanup = await installServerReplyReviewer(context, config, canEvaluate, trusted)
     } else if (canEvaluate) {
-      cleanup = await installServerEvaluateReviewer(context, config)
+      cleanup = await installServerEvaluateReviewer(context, config, trusted)
     } else if (canReply) {
-      cleanup = installServerV2Reviewer(context, config.diagnosticsPath)
+      cleanup = installServerV2Reviewer(context, config.diagnosticsPath, trustedOverride(context, trusted))
     }
     if (!cleanup) {
       capOutput?.()
@@ -90,11 +93,34 @@ function supportsEvaluateReview(context: unknown): boolean {
   )
 }
 
-async function installServerEvaluateReviewer(context: any, config: ReturnType<typeof parseConfig>): Promise<() => void> {
+/** The trusted-folder lists, when the trustedPaths option is set. */
+function trustedPathsFor(config: ReturnType<typeof parseConfig>): TrustedPaths | undefined {
+  if (!config.trustedPaths) return undefined
+  return createTrustedPaths({ rules: config.trustedPaths, globalConfigDir: globalConfigDirectory(undefined, undefined, config.globalConfigDir) })
+}
+
+function trustedOverride(context: any, trusted: TrustedPaths | undefined): Pick<ReviewerOverrides, "trusted"> {
+  if (!trusted) return {}
+  const projectID = typeof context.location?.project?.id === "string" ? context.location.project.id : undefined
+  return { trusted: { paths: trusted, ...(projectID ? { projectID } : {}) } }
+}
+
+async function installServerEvaluateReviewer(
+  context: any,
+  config: ReturnType<typeof parseConfig>,
+  trusted: TrustedPaths | undefined,
+): Promise<() => void> {
   const runtime = createServerRuntime(context, config.diagnosticsPath)
   const decider = createDecider(runtime.context, config, new OpenCodeClientAdapter(context))
   writeDiagnostic(config.diagnosticsPath, { timestamp: new Date().toISOString(), event: "plugin_started" })
-  const registration = await installEvaluateHook(context.permission as PermissionHookDomain, decider, config, context.location)
+  const registration = await installEvaluateHook(
+    context.permission as PermissionHookDomain,
+    decider,
+    config,
+    context.location,
+    undefined,
+    trusted,
+  )
   return () => {
     void disposeRegistration(registration)
     decider.dispose()
@@ -116,10 +142,12 @@ async function installServerReplyReviewer(
   context: any,
   config: ReturnType<typeof parseConfig>,
   canEvaluate: boolean,
+  trusted: TrustedPaths | undefined,
 ): Promise<() => void> {
   const settled = config.reviewPath === "auto" && canEvaluate ? createSettledLedger() : undefined
   const stopReply = installServerV2Reviewer(context, config.diagnosticsPath, {
     humanFallback: { budgetMs: evaluationBudgetMs(config), ...(settled ? { settled } : {}) },
+    ...trustedOverride(context, trusted),
   })
   let stopEvaluate: (() => void) | undefined
   try {
@@ -132,6 +160,7 @@ async function installServerReplyReviewer(
         config,
         context.location,
         (event, effect) => settled.record(evaluationKey(event), effect),
+        trusted,
       )
       stopEvaluate = () => {
         void disposeRegistration(registration)
@@ -319,7 +348,7 @@ function createServerRuntime(context: any, diagnosticsPath: string | undefined) 
 function installServerV2Reviewer(
   context: any,
   diagnosticsPath: string | undefined,
-  overrides: Pick<ReviewerOverrides, "humanFallback"> = {},
+  overrides: Pick<ReviewerOverrides, "humanFallback" | "trusted"> = {},
 ): () => void {
   const runtime = createServerRuntime(context, diagnosticsPath)
   const { listeners, getSession } = runtime

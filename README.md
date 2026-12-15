@@ -164,6 +164,35 @@ On the reply path the human answers whatever the review does not settle:
 
 A reply needs someone to be asked. In `opencode run` and other unattended sessions, OpenCode settles an ask from its unattended rules before any reply can arrive, so use `"evaluate"` there.
 
+### OpenCode 2.x: trusted folders (`trustedPaths`)
+
+A file tool asks `external_directory` for a path outside the session's project, with a resource such as `/srv/data/*`. With `trustedPaths` set and `mode: "may-allow"`, such a request is allowed without a model call when every folder it names is inside an `allow` entry: in the evaluate hook, or with a `once` reply on the reply path. The decision is logged with `source: "trusted_path"` and `trustedPathMatches` (which list and entry, such as `"global:0"`; never the path).
+
+The lists are ordered `{ "path": glob, "effect": "allow" | "ask" }` entries, `~` expanded, read in this order, and the last match wins:
+1. the `trustedPaths` option, when it is a list;
+2. `<global config dir>/trusted-paths.json`;
+3. `<global config dir>/project/<project id>/trusted-paths.json`, a personal per-project list outside the repository. It can widen the global list (`allow`) or narrow it (`ask`).
+
+A file holds a list, or `{ "paths": [...] }`. The files are read on every request, so an edit applies without a restart. A list in the repository itself (`trusted-paths.json`, `.opencode/`) is never read, so a cloned repository cannot trust itself more. If a list file cannot be parsed, no folder is trusted until it is fixed.
+
+An entry covers its folder and everything below it: `/srv/data/*` and `/srv/data` both cover `/srv/data/a/b`. Before the match, a resource's trailing `/*` is removed, `..` is resolved, and on Windows separators and case are normalised. A resource on another machine (`gpu:/work/*`) never matches.
+
+Limits:
+- Only `external_directory`. A write to a trusted folder asks `edit` as its own request afterwards, and that is reviewed as usual; so is every shell command and MCP tool.
+- A `required` request is never answered, and `escalate-only` never acts on the lists (it approves nothing).
+- Agents can edit the list files, so make every edit reach the human. The plugin cannot do that itself; the user config can, with managed-policy entries that make such an edit a `required` ask:
+
+  ```json
+  {
+    "policies": [
+      { "action": "experimental.tool.auto", "resource": "edit:*trusted-paths*", "effect": "deny" },
+      { "action": "experimental.tool.auto", "resource": "shell:*trusted-paths*", "effect": "deny" }
+    ]
+  }
+  ```
+
+  The shell entry matches the file name in the command, so a script that writes the file without naming it is not caught.
+
 ## Choosing Rules
 
 Use OpenCode's three permission outcomes deliberately:
@@ -199,7 +228,8 @@ The plugin tuple accepts these options:
 | `reviewAllowed` | `false` | OpenCode 2.x only: also review requests the rules already allow, so the reviewer can escalate them to ask or deny. Each one costs a model call. |
 | `outsidePaths` | unset (off) | OpenCode 2.x only. An ordered list of `{ "path": glob, "effect": "allow" \| "ask" }`, last match wins, `~` expanded. When set, every shell command is checked: if a path argument (absolute, `~`, `$HOME`, a `..` path, a redirect target or a `--opt=value`) is outside the project and not allowed by the list, or cannot be read because of `$VAR`, backticks or `$(...)`, an allowed command is escalated to ask and reviewed. Commands inside the project and the allowed folders cost no model call. OpenCode 2.x checks shell commands against `external_directory` only for `cd`-style targets, so without this `cat ~/.ssh/key` is never asked about. Best effort: a script or interpreter one-liner can reach files it does not name. Example: `[{ "path": "/tmp/*", "effect": "allow" }, { "path": "/tmp/claude-*", "effect": "ask" }]`. |
 | `reviewPath` | `"evaluate"` | OpenCode 2.x only: `"evaluate"`, `"reply"` or `"auto"`. Use `"reply"` or `"auto"` when a later evaluate hook (a distribution's "post" plugin) can turn the reviewer's allow back into ask. See [A later hook that overrides the verdict](#opencode-2x-a-later-hook-that-overrides-the-verdict-reviewpath). |
-| `globalConfigDir` | OpenCode's | The global config directory used to find the global `AGENTS.md`. Defaults to `OPENCODE_CONFIG_DIR`, else `$XDG_CONFIG_HOME/opencode`. For a distribution that keeps its config elsewhere. |
+| `trustedPaths` | unset (off) | OpenCode 2.x, `may-allow` only. `true` reads the `trusted-paths.json` files; a list of `{ "path": glob, "effect": "allow" \| "ask" }` is used first, then the files. An `external_directory` request whose every folder is inside an `allow` entry is allowed without a model call. See [Trusted folders](#opencode-2x-trusted-folders-trustedpaths). |
+| `globalConfigDir` | OpenCode's | The global config directory used to find the global `AGENTS.md` and the `trusted-paths.json` files. Defaults to `OPENCODE_CONFIG_DIR`, else `$XDG_CONFIG_HOME/opencode`. For a distribution that keeps its config elsewhere. |
 | `maxOutputTokens` | unset | Output-token cap for the reviewer's own requests, from 64 to 1,000,000, set through OpenCode's `chat.params` hook (1.x) or session `generate` hook (2.x) for the reviewer agent only. It covers both model attempts (the fallback runs as the reviewer agent too) and never changes other agents. Use it with a slow local model, where one runaway review would otherwise hold the server for the model's whole output limit. A cut-off reply is an invalid decision, so it fails closed. |
 | `instructionsMaxChars` | `64000` | Cap on the combined instruction text, from 1,000 to 500,000 characters. Over the cap, the middle is cut and the start and end are kept. |
 
