@@ -530,8 +530,9 @@ describe("server plugin", () => {
       },
       skill: { list: async () => [] },
       event: {
-        subscribe() {
-          subscribed = true
+        subscribe(input?: { types?: string[] }) {
+          // The reply path's subscription; batchEdits subscribes to session events only.
+          if (!input?.types || input.types.includes("permission.asked")) subscribed = true
           return { [Symbol.asyncIterator]: () => ({ async next() { return { done: true, value: undefined } } }) }
         },
       },
@@ -560,7 +561,7 @@ describe("server plugin", () => {
     return { context, hooks, sessionHooks, disposed, subscribed: () => subscribed }
   }
 
-  test("reviews through the V2 evaluate hook when the runtime offers it, without subscribing to events", async () => {
+  test("reviews through the V2 evaluate hook when the runtime offers it, without subscribing to permission events", async () => {
     const app = evaluateContext({ model: "a/b", mode: "may-allow" })
     const cleanup = await server.setup(app.context)
     try {

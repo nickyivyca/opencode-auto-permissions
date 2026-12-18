@@ -21,6 +21,37 @@ export function parseDecision(value: unknown, options: { ask?: boolean } = {}): 
   return { kind: decision as Decision["kind"], reasonCode, reason: reason.slice(0, MAX_REASON_LENGTH) }
 }
 
+const BATCH_KEYS = ["callID", "decision", "reason", "reasonCode"]
+
+/**
+ * A batch review's verdicts, one per call. A call whose verdict is missing, malformed, or given more
+ * than once has no entry, so it gets a review of its own. Null when the reply is not a verdict list.
+ */
+export function parseBatchDecisions(
+  value: unknown,
+  callIDs: ReadonlyArray<string>,
+  options: { ask?: boolean } = {},
+): Map<string, Decision> | null {
+  if (!isRecord(value) || Object.keys(value).join(",") !== "verdicts" || !Array.isArray(value.verdicts)) return null
+  const wanted = new Set(callIDs)
+  const decisions = new Map<string, Decision>()
+  const rejected = new Set<string>()
+  for (const item of value.verdicts) {
+    if (!isRecord(item) || typeof item.callID !== "string" || !wanted.has(item.callID)) continue
+    const callID = item.callID
+    const decision = Object.keys(item).sort().join(",") === BATCH_KEYS.join(",")
+      ? parseDecision({ decision: item.decision, reasonCode: item.reasonCode, reason: item.reason }, options)
+      : null
+    if (!decision || decisions.has(callID) || rejected.has(callID)) {
+      decisions.delete(callID)
+      rejected.add(callID)
+      continue
+    }
+    decisions.set(callID, decision)
+  }
+  return decisions
+}
+
 function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null && !Array.isArray(value)
 }

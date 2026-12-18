@@ -24,6 +24,8 @@ describe("parseConfig", () => {
       outsidePaths: undefined,
       reviewPath: "evaluate",
       trustedPaths: undefined,
+      batchEdits: "same-file",
+      batchHoldMs: 300_000,
     })
   })
 

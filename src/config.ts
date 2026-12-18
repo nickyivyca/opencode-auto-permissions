@@ -8,6 +8,7 @@ const DEFAULT_TIMEOUT_MS = 30_000
 const MAX_TIMEOUT_MS = 300_000
 const DEFAULT_USER_MESSAGE_COUNT = 8
 const DEFAULT_INSTRUCTIONS_MAX_CHARS = 64_000
+const DEFAULT_BATCH_HOLD_MS = 300_000
 
 export interface Config {
   model: ReviewModel | undefined
@@ -51,6 +52,11 @@ export interface Config {
   // trusted-paths.json files in the global config directory and its per-project overlay.
   // Undefined = off; true = the files only.
   trustedPaths: OutsidePathRule[] | undefined
+  // 2.x server. "same-file": one review decides a turn's edits to one file; the other calls' allow
+  // verdicts are held until their asks arrive. false: one review per ask.
+  batchEdits: "same-file" | false
+  // How long a held verdict stays usable.
+  batchHoldMs: number
 }
 
 export function parseConfig(options: Readonly<Record<string, unknown>>): Config {
@@ -94,6 +100,8 @@ export function parseConfig(options: Readonly<Record<string, unknown>>): Config 
     outsidePaths: parseOutsidePaths(options.outsidePaths),
     reviewPath: parseReviewPath(options.reviewPath),
     trustedPaths: parseTrustedPaths(options.trustedPaths),
+    batchEdits: parseBatchEdits(options.batchEdits),
+    batchHoldMs: boundedInteger(options.batchHoldMs, DEFAULT_BATCH_HOLD_MS, 1_000, 3_600_000, "batchHoldMs"),
   }
 }
 
@@ -120,6 +128,12 @@ function parseTrustedPaths(value: unknown): OutsidePathRule[] | undefined {
   } catch (error) {
     throw new Error(`Auto Permissions trustedPaths: ${(error as Error).message}`)
   }
+}
+
+function parseBatchEdits(value: unknown): Config["batchEdits"] {
+  if (value === undefined) return "same-file"
+  if (value === false || value === "same-file") return value
+  throw new Error('Auto Permissions batchEdits must be "same-file" or false')
 }
 
 function parseReviewPath(value: unknown): Config["reviewPath"] {

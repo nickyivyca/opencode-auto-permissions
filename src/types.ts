@@ -131,6 +131,8 @@ export interface ReviewerClient {
     onUsage?(usage: ReviewUsage): void
     // Offer the ask verdict in the output format.
     ask?: boolean
+    // batchEdits: ask for a list of verdicts, one per callID.
+    batch?: boolean
   }): Promise<unknown>
   reply(input: {
     sessionID: string

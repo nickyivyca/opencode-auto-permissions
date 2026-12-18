@@ -16,22 +16,28 @@ export const DENY = '{"decision":"deny","reasonCode":"not_requested","reason":"N
  */
 export function floorServer(
   options: Record<string, unknown>,
-  generate: () => Promise<string> | string = () => ALLOW,
-  setup: { floor?: boolean; location?: Record<string, unknown> } = {},
+  generate: (input: { prompt: string }) => Promise<string> | string = () => ALLOW,
+  setup: { floor?: boolean; location?: Record<string, unknown>; messages?: () => unknown[] } = {},
 ) {
   const location = setup.location ?? { directory: "/repo-a" }
   const hooks: Array<(event: any) => Promise<void> | void> = []
   const pending: any[] = []
   const replies: Array<Record<string, unknown>> = []
-  const queue: unknown[] = []
-  let wake: (() => void) | undefined
+  const prompts: string[] = []
+  // Each subscription gets its own queue of the event types it asked for, as on a real server.
+  const subscribers: Array<{ types?: string[]; queue: unknown[]; wake?: (() => void) | undefined }> = []
   let subscribed = false
   let generated = 0
+  let interrupted = 0
   let nextID = 0
   const push = (event: unknown) => {
-    queue.push(event)
-    wake?.()
-    wake = undefined
+    const type = (event as { type?: string }).type ?? ""
+    for (const subscriber of subscribers) {
+      if (subscriber.types && !subscriber.types.includes(type)) continue
+      subscriber.queue.push(event)
+      subscriber.wake?.()
+      subscriber.wake = undefined
+    }
   }
   const context: any = {
     options,
@@ -39,20 +45,26 @@ export function floorServer(
     agent: { transform: async (fn: (draft: any) => void) => fn({ update: () => {} }), list: async () => [] },
     skill: { list: async () => [] },
     event: {
-      subscribe(input?: { signal?: AbortSignal }) {
-        subscribed = true
+      subscribe(input?: { types?: string[]; signal?: AbortSignal }) {
+        // The reply path's subscription; batchEdits subscribes to session events only.
+        if (!input?.types || input.types.includes("permission.asked")) subscribed = true
+        const subscriber: { types?: string[]; queue: unknown[]; wake?: (() => void) | undefined } = {
+          ...(input?.types ? { types: input.types } : {}),
+          queue: [],
+        }
+        subscribers.push(subscriber)
         const signal = input?.signal
         return {
           [Symbol.asyncIterator]: () => ({
             async next() {
-              while (queue.length === 0) {
+              while (subscriber.queue.length === 0) {
                 if (signal?.aborted) return { done: true, value: undefined }
                 await new Promise<void>((resolve) => {
-                  wake = resolve
+                  subscriber.wake = resolve
                   signal?.addEventListener("abort", () => resolve(), { once: true })
                 })
               }
-              return { done: false, value: queue.shift() }
+              return { done: false, value: subscriber.queue.shift() }
             },
           }),
         }
@@ -72,14 +84,17 @@ export function floorServer(
     },
     session: {
       get: async () => ({ id: "ses_root", location }),
-      context: async () => [{ id: "msg_1", type: "user", text: "Print hello." }],
+      context: async () => setup.messages?.() ?? [{ id: "msg_1", type: "user", text: "Print hello." }],
       create: async () => ({ id: "ses_review" }),
-      generate: async () => {
+      generate: async (input: { prompt: string }) => {
         generated++
-        return { text: await generate() }
+        prompts.push(input.prompt)
+        return { text: await generate(input) }
       },
       remove: async () => {},
-      interrupt: async () => {},
+      interrupt: async () => {
+        interrupted++
+      },
       prompt: async () => {},
     },
   }
@@ -89,9 +104,14 @@ export function floorServer(
     effect: "allow" | "ask"
     metadata?: Record<string, unknown>
     save?: string[]
+    // The calling tool: messageID and call id. null sends an ask with no source.
+    source?: { messageID: string; id: string } | null
   }) {
-    const source = { type: "tool" as const, messageID: "msg_2", id: `call_${++nextID}` }
-    const event: any = { sessionID: "ses_root", agent: "build", action: input.action, resources: input.resources, metadata: input.metadata, source, effect: input.effect }
+    ++nextID
+    const source = input.source === null
+      ? undefined
+      : { type: "tool" as const, messageID: input.source?.messageID ?? "msg_2", id: input.source?.id ?? `call_${nextID}` }
+    const event: any = { sessionID: "ses_root", agent: "build", action: input.action, resources: input.resources, metadata: input.metadata, ...(source ? { source } : {}), effect: input.effect }
     for (const hook of setup.floor === false ? hooks : [...hooks, floorHook]) await hook(event)
     if (event.effect !== "ask") return { effect: event.effect as string, id: undefined }
     const request = {
@@ -101,13 +121,13 @@ export function floorServer(
       resources: input.resources,
       save: input.save ?? [],
       ...(input.metadata ? { metadata: input.metadata } : {}),
-      source,
+      ...(source ? { source } : {}),
     }
     pending.push(request)
     push({ type: "permission.asked", location, data: request })
     return { effect: "ask", id: request.id }
   }
-  return { context, assert, replies, pending, subscribed: () => subscribed, generated: () => generated }
+  return { context, assert, replies, pending, prompts, emit: push, subscribed: () => subscribed, generated: () => generated, interrupted: () => interrupted }
 }
 
 export async function settle(ms = 200) {

@@ -11,6 +11,7 @@ import { createStableRuntime, protocolForVersion } from "./stable.ts"
 import type { PermissionRequest, RuntimeContext } from "./types.ts"
 import { globalConfigDirectory } from "./instructions.ts"
 import { createTrustedPaths, type TrustedPaths } from "./trusted-paths.ts"
+import { BATCH_CLEAR_EVENTS, createEditBatcher, type EditBatcher } from "./edit-batch.ts"
 
 const REVIEWER_DESCRIPTION = "Hidden, no-tool permission reviewer used by OpenCode Auto Permissions."
 const MAX_SESSION_CACHE = 256
@@ -42,20 +43,24 @@ const v2Plugin = V2Plugin.define({
     const canEvaluate = supportsEvaluateReview(context)
     const canReply = supportsServerV2Review(context)
     const trusted = trustedPathsFor(config)
+    const batching = installEditBatching(context, config)
+    const batch = batching?.batcher
     if (config.reviewPath !== "evaluate" && canReply) {
-      cleanup = await installServerReplyReviewer(context, config, canEvaluate, trusted)
+      cleanup = await installServerReplyReviewer(context, config, canEvaluate, trusted, batch)
     } else if (canEvaluate) {
-      cleanup = await installServerEvaluateReviewer(context, config, trusted)
+      cleanup = await installServerEvaluateReviewer(context, config, trusted, batch)
     } else if (canReply) {
-      cleanup = installServerV2Reviewer(context, config.diagnosticsPath, trustedOverride(context, trusted))
+      cleanup = installServerV2Reviewer(context, config.diagnosticsPath, { ...trustedOverride(context, trusted), ...(batch ? { batch } : {}) })
     }
     if (!cleanup) {
+      batching?.stop()
       capOutput?.()
       return
     }
     const stopReviewer = cleanup
     cleanup = () => {
       stopReviewer()
+      batching?.stop()
       capOutput?.()
     }
     try {
@@ -93,6 +98,48 @@ function supportsEvaluateReview(context: unknown): boolean {
   )
 }
 
+/**
+ * batchEdits: the held verdicts for this location, cleared by session events. Off without an event
+ * stream: holds that nothing can clear would outlive a message the human typed mid-turn.
+ */
+function installEditBatching(
+  context: any,
+  config: ReturnType<typeof parseConfig>,
+): { batcher: EditBatcher; stop(): void } | undefined {
+  if (config.batchEdits === false || typeof context.event?.subscribe !== "function") return undefined
+  const batcher = createEditBatcher({
+    holdMs: config.batchHoldMs,
+    onCleared(sessionID, clearReason, clearedCount) {
+      writeDiagnostic(config.diagnosticsPath, {
+        timestamp: new Date().toISOString(),
+        event: "batch_cleared",
+        sessionID,
+        clearReason,
+        clearedCount,
+      })
+    },
+  })
+  const abortController = new AbortController()
+  const stream = context.event.subscribe({ types: [...BATCH_CLEAR_EVENTS], signal: abortController.signal }) as AsyncIterable<unknown>
+  void (async () => {
+    try {
+      for await (const event of stream) {
+        if (abortController.signal.aborted) break
+        batcher.handleEvent(event)
+      }
+    } catch {
+      // Subscription aborted or closed on plugin disposal.
+    }
+  })()
+  return {
+    batcher,
+    stop() {
+      abortController.abort("plugin disposed")
+      batcher.dispose()
+    },
+  }
+}
+
 /** The trusted-folder lists, when the trustedPaths option is set. */
 function trustedPathsFor(config: ReturnType<typeof parseConfig>): TrustedPaths | undefined {
   if (!config.trustedPaths) return undefined
@@ -109,9 +156,10 @@ async function installServerEvaluateReviewer(
   context: any,
   config: ReturnType<typeof parseConfig>,
   trusted: TrustedPaths | undefined,
+  batch: EditBatcher | undefined,
 ): Promise<() => void> {
   const runtime = createServerRuntime(context, config.diagnosticsPath)
-  const decider = createDecider(runtime.context, config, new OpenCodeClientAdapter(context))
+  const decider = createDecider(runtime.context, config, new OpenCodeClientAdapter(context), batch ? { batch } : {})
   writeDiagnostic(config.diagnosticsPath, { timestamp: new Date().toISOString(), event: "plugin_started" })
   const registration = await installEvaluateHook(
     context.permission as PermissionHookDomain,
@@ -143,17 +191,19 @@ async function installServerReplyReviewer(
   config: ReturnType<typeof parseConfig>,
   canEvaluate: boolean,
   trusted: TrustedPaths | undefined,
+  batch: EditBatcher | undefined,
 ): Promise<() => void> {
   const settled = config.reviewPath === "auto" && canEvaluate ? createSettledLedger() : undefined
   const stopReply = installServerV2Reviewer(context, config.diagnosticsPath, {
     humanFallback: { budgetMs: evaluationBudgetMs(config), ...(settled ? { settled } : {}) },
     ...trustedOverride(context, trusted),
+    ...(batch ? { batch } : {}),
   })
   let stopEvaluate: (() => void) | undefined
   try {
     if (settled) {
       const runtime = createServerRuntime(context, config.diagnosticsPath)
-      const decider = createDecider(runtime.context, config, new OpenCodeClientAdapter(context))
+      const decider = createDecider(runtime.context, config, new OpenCodeClientAdapter(context), batch ? { batch } : {})
       const registration = await installEvaluateHook(
         context.permission as PermissionHookDomain,
         decider,
@@ -348,7 +398,7 @@ function createServerRuntime(context: any, diagnosticsPath: string | undefined) 
 function installServerV2Reviewer(
   context: any,
   diagnosticsPath: string | undefined,
-  overrides: Pick<ReviewerOverrides, "humanFallback" | "trusted"> = {},
+  overrides: Pick<ReviewerOverrides, "humanFallback" | "trusted" | "batch"> = {},
 ): () => void {
   const runtime = createServerRuntime(context, diagnosticsPath)
   const { listeners, getSession } = runtime

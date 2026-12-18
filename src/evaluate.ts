@@ -232,11 +232,16 @@ export function installEvaluateHook(
 
     let outcome: ReviewOutcome
     let source: DecisionSource | undefined
+    let batch: { batchRequestID?: string; batchSize?: number } = {}
     try {
       const result = await Promise.race([decider.decide(request, controller.signal), budget])
       if (!result) throw new Error("Permission review timed out")
       outcome = { decision: result.decision }
       source = result.source
+      batch = {
+        ...(result.batchRequestID ? { batchRequestID: result.batchRequestID } : {}),
+        ...(result.batchSize ? { batchSize: result.batchSize } : {}),
+      }
     } catch (error) {
       outcome = { failure: error }
     } finally {
@@ -273,6 +278,7 @@ export function installEvaluateHook(
         ...common,
         event: "decision",
         ...(source ? { source } : {}),
+        ...batch,
         decision: outcome.decision.kind,
         reasonCode: outcome.decision.reasonCode,
         reason: outcome.decision.reason,

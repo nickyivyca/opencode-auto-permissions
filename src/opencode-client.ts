@@ -84,8 +84,10 @@ export class OpenCodeClientAdapter implements ReviewerClient {
     onTokens?(tokens: ReviewTokens): void
     onUsage?(usage: ReviewUsage): void
     ask?: boolean
+    batch?: boolean
   }): Promise<unknown> {
     if (typeof this.client.session?.generate === "function") return this.generateCurrent(input)
+    if (input.batch) throw new Error("Batch review needs the OpenCode 2.x session API")
     const stable = typeof this.client.postSessionIdPermissionsPermissionId === "function"
     const session = stable ? this.client.session : (this.client.v2?.session ?? this.client.session)
     if (!session || typeof session.create !== "function" || typeof session.prompt !== "function") {
@@ -258,6 +260,7 @@ export class OpenCodeClientAdapter implements ReviewerClient {
     model: ReviewModel
     signal: AbortSignal
     ask?: boolean
+    batch?: boolean
   }): Promise<unknown> {
     await mkdir(REVIEWER_DIRECTORY, { recursive: true })
     let sessionID: string | undefined
@@ -279,7 +282,9 @@ export class OpenCodeClientAdapter implements ReviewerClient {
       }, { signal: input.signal }))
       if (!isRecord(session) || typeof session.id !== "string") throw new Error("OpenCode failed to create a reviewer session")
       sessionID = session.id
-      const strictPrompt = `${input.prompt}\n\nReturn only one JSON object without Markdown fences with exactly these keys: "decision" (${decisionChoices(input.ask)}), "reasonCode" (lower_snake_case), and "reason" (one sentence).`
+      const strictPrompt = input.batch
+        ? `${input.prompt}\n\nReturn only one JSON object without Markdown fences with exactly one key, "verdicts": a list with one object per call, each with exactly these keys: "callID" (copied from the request), "decision" (${decisionChoices(input.ask)}), "reasonCode" (lower_snake_case), and "reason" (one sentence).`
+        : `${input.prompt}\n\nReturn only one JSON object without Markdown fences with exactly these keys: "decision" (${decisionChoices(input.ask)}), "reasonCode" (lower_snake_case), and "reason" (one sentence).`
       const result = unwrapData(await this.client.session.generate({ sessionID, prompt: strictPrompt }, { signal: input.signal }))
       if (!isRecord(result) || typeof result.text !== "string") throw new Error("OpenCode reviewer returned no text output")
       return JSON.parse(result.text)

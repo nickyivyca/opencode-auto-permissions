@@ -14,7 +14,7 @@ import {
   renderInstructions,
 } from "./instructions.ts"
 import { applyDeterministicPolicy } from "./policy.ts"
-import { buildReviewPrompt } from "./prompt.ts"
+import { buildBatchReviewPrompt, buildReviewPrompt } from "./prompt.ts"
 import type {
   Decision,
   PermissionProtocol,
@@ -26,12 +26,13 @@ import type {
   ReviewerClient,
   RuntimeContext,
 } from "./types.ts"
-import { parseDecision } from "./verdict.ts"
+import { parseBatchDecisions, parseDecision } from "./verdict.ts"
 import { describeError, failureCategory, writeDiagnostic } from "./diagnostics.ts"
 import { writeUsage, type UsageRecord } from "./usage.ts"
 import { requestKey, type SettledLedger } from "./reply-path.ts"
 import { trustedPathSettlement } from "./evaluate.ts"
 import type { TrustedPaths } from "./trusted-paths.ts"
+import type { BatchMember, EditBatcher } from "./edit-batch.ts"
 
 export interface ReviewerOverrides {
   client?: ReviewerClient
@@ -41,6 +42,8 @@ export interface ReviewerOverrides {
   humanFallback?: HumanFallback
   // 2.x server: trusted folders for external_directory requests, and the plugin location's project.
   trusted?: { paths: TrustedPaths; projectID?: string }
+  // 2.x server, batchEdits on: the held verdicts shared by every decider of this plugin location.
+  batch?: EditBatcher
 }
 
 /**
@@ -54,12 +57,20 @@ export interface HumanFallback {
   settled?: SettledLedger
 }
 
-export type DecisionSource = "policy" | "model" | "session" | "evaluate" | "trusted_path"
+export type DecisionSource = "policy" | "model" | "session" | "evaluate" | "trusted_path" | "batch"
 
 export interface DecisionOutcome {
   decision: Decision
   source: DecisionSource
   input: ReviewInput
+  // batchEdits: the request whose review decided this call (source "batch"), or the size of the group
+  // this request's own review decided (source "model").
+  batchRequestID?: string
+  batchSize?: number
+}
+
+export interface DeciderOptions {
+  batch?: EditBatcher
 }
 
 export interface Decider {
@@ -74,45 +85,75 @@ export interface Decider {
  * instruction files, deterministic policy, reused session approvals, then the
  * model, with concurrent identical requests sharing one model review.
  */
-export function createDecider(context: RuntimeContext, config: Config, client: ReviewerClient): Decider {
+export function createDecider(
+  context: RuntimeContext,
+  config: Config,
+  client: ReviewerClient,
+  options: DeciderOptions = {},
+): Decider {
   const sharedReviews = new Map<string, Promise<Decision>>()
   const sessionApprovals = new Set<string>()
   const sharedReviewController = new AbortController()
+  const batch = config.batchEdits === "same-file" ? options.batch : undefined
+  const decideOne = async (request: PermissionRequest, signal: AbortSignal): Promise<DecisionOutcome | undefined> => {
+    const input = await withInstructions(
+      context,
+      config,
+      request,
+      await collectReviewInput(context, request, config.userMessageCount),
+    )
+    if (signal.aborted) return undefined
+
+    const policyDecision = applyDeterministicPolicy(input)
+    if (!policyDecision && batch) {
+      const batched = await batchDecision(context, client, config, batch, request, input, signal, sharedReviewController.signal)
+      if (batched === "aborted" || signal.aborted) return undefined
+      if (batched) return { ...batched, input }
+    }
+    const approvalKey = reusableApprovalKey(config, request, input)
+    const cachedDecision = !policyDecision && approvalKey && sessionApprovals.has(approvalKey)
+      ? {
+          kind: "allow" as const,
+          reasonCode: "session_approval_reused",
+          reason: "Reuses an approved narrow pattern from this session.",
+        }
+      : undefined
+    const reviewKey = concurrentReviewKey(request, input)
+    let shared = sharedReviews.get(reviewKey)
+    if (!policyDecision && !cachedDecision && !shared) {
+      shared = modelDecision(context, client, config, request.id, input, sharedReviewController.signal)
+      sharedReviews.set(reviewKey, shared)
+      void shared.finally(() => {
+        if (sharedReviews.get(reviewKey) === shared) sharedReviews.delete(reviewKey)
+      }).catch(() => undefined)
+    }
+    const decision = policyDecision ?? cachedDecision ?? (await shared!)
+    if (signal.aborted) return undefined
+
+    if (approvalKey && (decision.kind === "allow" || decision.kind === "allow_session")) {
+      sessionApprovals.add(approvalKey)
+    }
+    return { decision, source: decisionSource(policyDecision, cachedDecision), input }
+  }
   return {
     async decide(request, signal) {
-      const input = await withInstructions(
-        context,
-        config,
-        request,
-        await collectReviewInput(context, request, config.userMessageCount),
-      )
-      if (signal.aborted) return undefined
-
-      const policyDecision = applyDeterministicPolicy(input)
-      const approvalKey = reusableApprovalKey(config, request, input)
-      const cachedDecision = !policyDecision && approvalKey && sessionApprovals.has(approvalKey)
-        ? {
-            kind: "allow" as const,
-            reasonCode: "session_approval_reused",
-            reason: "Reuses an approved narrow pattern from this session.",
-          }
-        : undefined
-      const reviewKey = concurrentReviewKey(request, input)
-      let shared = sharedReviews.get(reviewKey)
-      if (!policyDecision && !cachedDecision && !shared) {
-        shared = modelDecision(context, client, config, request.id, input, sharedReviewController.signal)
-        sharedReviews.set(reviewKey, shared)
-        void shared.finally(() => {
-          if (sharedReviews.get(reviewKey) === shared) sharedReviews.delete(reviewKey)
-        }).catch(() => undefined)
+      if (!batch) return decideOne(request, signal)
+      let outcome: DecisionOutcome | undefined
+      try {
+        outcome = await decideOne(request, signal)
+      } catch (error) {
+        // A failed review leaves the request to the human, who may answer it differently.
+        batch.clearSession(request.sessionID, "failure")
+        throw error
       }
-      const decision = policyDecision ?? cachedDecision ?? (await shared!)
-      if (signal.aborted) return undefined
-
-      if (approvalKey && (decision.kind === "allow" || decision.kind === "allow_session")) {
-        sessionApprovals.add(approvalKey)
+      if (outcome && (outcome.decision.kind === "deny" || outcome.decision.kind === "ask")) {
+        batch.clearSession(request.sessionID, "verdict")
       }
-      return { decision, source: decisionSource(policyDecision, cachedDecision), input }
+      // A call is decided once: it never joins a later group.
+      if (request.action === "edit" && request.source?.type === "tool") {
+        batch.mark(request.sessionID, request.source.messageID, [request.source.callID])
+      }
+      return outcome
     },
     dispose() {
       sharedReviewController.abort("plugin disposed")
@@ -126,7 +167,7 @@ export function installReviewer(context: RuntimeContext, overrides: ReviewerOver
   const config = parseConfig(context.options)
   const client = overrides.client ?? new OpenCodeClientAdapter(context.client)
   const inFlight = new Map<string, AbortController>()
-  const decider = createDecider(context, config, client)
+  const decider = createDecider(context, config, client, overrides.batch ? { batch: overrides.batch } : {})
   const configuredProtocols: PermissionProtocol[] = overrides.protocols ?? ["stable", "v2"]
   const protocols = new Set(configuredProtocols)
   writeDiagnostic(config.diagnosticsPath, {
@@ -231,7 +272,15 @@ async function reviewAndReply(
   if (!outcome || parentSignal.aborted) return
   const { decision, source } = outcome
   const input = (outcome as Partial<DecisionOutcome>).input
-  const extra = trusted ? { trustedPathMatches: trusted.matches } : undefined
+  const batched = outcome as Partial<DecisionOutcome>
+  const extra = trusted
+    ? { trustedPathMatches: trusted.matches }
+    : batched.batchRequestID || batched.batchSize
+      ? {
+          ...(batched.batchRequestID ? { batchRequestID: batched.batchRequestID } : {}),
+          ...(batched.batchSize ? { batchSize: batched.batchSize } : {}),
+        }
+      : undefined
 
   overrides.onDecision?.(request, decision, config.shadow)
   if (config.shadow) {
@@ -407,7 +456,7 @@ function writeDecision(
   source: DecisionSource,
   replyResult?: "replied" | "replied_with_reason" | "not_found" | "manual",
   approvalScope?: "once" | "session",
-  extra?: { trustedPathMatches?: string[] },
+  extra?: { trustedPathMatches?: string[]; batchRequestID?: string; batchSize?: number },
 ): void {
   writeDiagnostic(config.diagnosticsPath, {
     ...extra,
@@ -543,7 +592,18 @@ async function withInstructions(
   return { ...input, context: { ...input.context, instructions: rendered.text } }
 }
 
-async function modelDecision(
+/** What one model review asks for and how its reply is read. */
+interface ReviewSpec<T> {
+  prompt: string
+  parse(structured: unknown): T | null
+  batch?: { size: number }
+}
+
+function singleReview(input: ReviewInput, config: Config): ReviewSpec<Decision> {
+  return { prompt: buildReviewPrompt(input), parse: (structured) => parseDecision(structured, { ask: config.ask }) }
+}
+
+function modelDecision(
   context: RuntimeContext,
   client: ReviewerClient,
   config: Config,
@@ -551,6 +611,18 @@ async function modelDecision(
   input: Awaited<ReturnType<typeof collectReviewInput>>,
   parentSignal: AbortSignal,
 ): Promise<Decision> {
+  return modelReview(context, client, config, requestID, input, parentSignal, singleReview(input, config))
+}
+
+async function modelReview<T>(
+  context: RuntimeContext,
+  client: ReviewerClient,
+  config: Config,
+  requestID: string,
+  input: Awaited<ReturnType<typeof collectReviewInput>>,
+  parentSignal: AbortSignal,
+  spec: ReviewSpec<T>,
+): Promise<T> {
   const inheritedModel = input.context.model
   const candidates: ReviewModel[] = []
   if (config.model) {
@@ -574,6 +646,7 @@ async function modelDecision(
       ...(model.variant ? { variant: model.variant } : {}),
       attempt: index + 1,
       ...(input.context.instructions ? { instructionChars: input.context.instructions.length } : {}),
+      ...(spec.batch ? { batchSize: spec.batch.size } : {}),
     }
     writeDiagnostic(config.diagnosticsPath, {
       ...diagnostic, timestamp: new Date().toISOString(), event: "model_attempt",
@@ -601,11 +674,12 @@ async function modelDecision(
       let tokens: ReviewTokens | undefined
       const decision = await singleModelDecision(client, config, input, parentSignal, model, (reported) => {
         tokens = reported
-      }, onUsage)
+      }, onUsage, spec)
       outcome = "decision"
       recordUsage()
       writeDiagnostic(config.diagnosticsPath, {
-        ...diagnostic, timestamp: new Date().toISOString(), event: "model_decision", decision: decision.kind,
+        ...diagnostic, timestamp: new Date().toISOString(), event: "model_decision",
+        ...(isDecision(decision) ? { decision: decision.kind } : {}),
         ...(tokens ? { tokens } : {}),
       })
       return decision
@@ -631,7 +705,7 @@ async function modelDecision(
  * on another model. Each attempt receives the full timeout budget so a slow
  * primary does not consume the fallback's window.
  */
-async function singleModelDecision(
+async function singleModelDecision<T>(
   client: ReviewerClient,
   config: Config,
   input: Awaited<ReturnType<typeof collectReviewInput>>,
@@ -639,7 +713,8 @@ async function singleModelDecision(
   model: ReviewModel,
   onTokens: (tokens: ReviewTokens) => void,
   onUsage: ((usage: ReviewUsage) => void) | undefined,
-): Promise<Decision> {
+  spec: ReviewSpec<T>,
+): Promise<T> {
   const timeout = new AbortController()
   const timer = setTimeout(() => timeout.abort("review timed out"), config.timeoutMs)
   const abort = () => timeout.abort(parentSignal.reason)
@@ -655,7 +730,7 @@ async function singleModelDecision(
     let structured: unknown
     try {
       structured = await Promise.race([aborted, client.generate({
-        prompt: buildReviewPrompt(input),
+        prompt: spec.prompt,
         model,
         parentSessionID: input.context.rootSessionID,
         ...(input.context.directory ? { location: { directory: input.context.directory } } : {}),
@@ -663,12 +738,13 @@ async function singleModelDecision(
         onTokens,
         ...(onUsage ? { onUsage } : {}),
         ...(config.ask ? { ask: true } : {}),
+        ...(spec.batch ? { batch: true } : {}),
       })])
     } catch (error) {
       if (timeout.signal.aborted && !parentSignal.aborted) throw new Error("Permission review timed out")
       throw error
     }
-    const decision = parseDecision(structured, { ask: config.ask })
+    const decision = spec.parse(structured)
     if (!decision) throw new Error("Reviewer returned an invalid decision")
     return decision
   } finally {
@@ -676,6 +752,100 @@ async function singleModelDecision(
     timeout.signal.removeEventListener("abort", rejectOnAbort)
     parentSignal.removeEventListener("abort", abort)
   }
+}
+
+function isDecision(value: unknown): value is Decision {
+  return typeof value === "object" && value !== null && typeof Reflect.get(value, "kind") === "string"
+}
+
+/**
+ * batchEdits for one edit ask: a held verdict for exactly this call, or one review for the call and
+ * the other edits to the same file in its message. Null means "review this request alone"; "aborted"
+ * means the request's own review was cancelled, and nothing is held.
+ */
+async function batchDecision(
+  context: RuntimeContext,
+  client: ReviewerClient,
+  config: Config,
+  batch: EditBatcher,
+  request: PermissionRequest,
+  input: ReviewInput,
+  signal: AbortSignal,
+  sharedSignal: AbortSignal,
+): Promise<Omit<DecisionOutcome, "input"> | "aborted" | null> {
+  if (request.action !== "edit" || request.protocol !== "v2" || request.source?.type !== "tool") return null
+  const { messageID, callID } = request.source
+  const sessionID = request.sessionID
+  const read = () => batch.scan(sessionID, messageID, callID, context.data.session.message.get(sessionID, messageID), input.context.directory)
+  let scan = read()
+  if (!scan) return null
+  const heldOutcome = (member: BatchMember) => {
+    const held = batch.take(sessionID, messageID, member)
+    return held ? { decision: held.decision, source: "batch" as const, batchRequestID: held.requestID } : undefined
+  }
+  const held = heldOutcome(scan.current)
+  if (held) return held
+  const running = batch.inflight(sessionID, messageID, callID)
+  if (running) {
+    // Another ask's group review covers this call: wait for it instead of reviewing twice.
+    await Promise.race([running, abortPromise(signal)]).catch(() => undefined)
+    if (signal.aborted) return "aborted"
+    await context.data.session.message.sync(sessionID)
+    scan = read()
+    return scan ? heldOutcome(scan.current) ?? null : null
+  }
+  if (batch.marked(sessionID, messageID, callID) || scan.group.length < 2) return null
+
+  const group = scan.group
+  const others = group.filter((member) => member.callID !== callID)
+  const generation = batch.generation(sessionID)
+  batch.mark(sessionID, messageID, group.map((member) => member.callID))
+  let finish!: () => void
+  batch.track(sessionID, messageID, others.map((member) => member.callID), new Promise<void>((resolve) => (finish = resolve)))
+  try {
+    const callIDs = group.map((member) => member.callID)
+    const spec: ReviewSpec<Map<string, Decision>> = {
+      prompt: buildBatchReviewPrompt(input, group.map((member) => ({ callID: member.callID, tool: member.tool, toolInput: member.input }))),
+      parse: (structured) => parseBatchDecisions(structured, callIDs, { ask: config.ask }),
+      batch: { size: group.length },
+    }
+    // Cancelled with the request (the human answered it), unlike a shared single review.
+    const reviewSignal = AbortSignal.any([signal, sharedSignal])
+    const verdicts = await modelReview(context, client, config, request.id, input, reviewSignal, spec)
+    if (signal.aborted) return "aborted"
+    const stopped = group.some((member) => {
+      const kind = verdicts.get(member.callID)?.kind
+      return kind === "deny" || kind === "ask"
+    })
+    let heldCount = 0
+    if (!stopped) {
+      for (const member of others) {
+        const decision = verdicts.get(member.callID)
+        if (decision && batch.hold(sessionID, messageID, member, { decision, requestID: request.id }, generation)) heldCount++
+      }
+    }
+    writeDiagnostic(config.diagnosticsPath, {
+      timestamp: new Date().toISOString(),
+      event: "batch_review",
+      requestID: request.id,
+      sessionID,
+      action: request.action,
+      batchSize: group.length,
+      batchVerdicts: verdicts.size,
+      batchHeld: heldCount,
+    })
+    const own = verdicts.get(callID)
+    return own ? { decision: own, source: "model", batchSize: group.length } : null
+  } finally {
+    finish()
+  }
+}
+
+function abortPromise(signal: AbortSignal): Promise<never> {
+  return new Promise<never>((_resolve, reject) => {
+    if (signal.aborted) reject(new DOMException("Review aborted", "AbortError"))
+    else signal.addEventListener("abort", () => reject(new DOMException("Review aborted", "AbortError")), { once: true })
+  })
 }
 
 function sameModelId(left: ReviewModel, right: ReviewModel): boolean {

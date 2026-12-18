@@ -24,6 +24,8 @@ export interface DiagnosticRecord {
     | "instructions_truncated"
     | "instructions_missing"
     | "trusted_paths_invalid"
+    | "batch_review"
+    | "batch_cleared"
   requestID?: string
   sessionID?: string
   // "v2-evaluate": decided inside OpenCode 2.x's permission evaluate hook, before anyone is asked.
@@ -33,7 +35,8 @@ export interface DiagnosticRecord {
   elapsedMs?: number
   // "evaluate": reviewPath "auto" reused the evaluate hook's verdict on the published ask.
   // "trusted_path": an external_directory request inside the trusted folders, settled without a model call.
-  source?: "policy" | "model" | "session" | "evaluate" | "trusted_path"
+  // "batch": a verdict held from a batch review (batchRequestID names that review's request).
+  source?: "policy" | "model" | "session" | "evaluate" | "trusted_path" | "batch"
   decision?: Decision["kind"]
   approvalScope?: "once" | "session"
   reasonCode?: string
@@ -71,6 +74,14 @@ export interface DiagnosticRecord {
   trustedPathMatches?: string[]
   // trustedPaths: the list that could not be read, so no folder was trusted.
   trustedPathList?: "options" | "global" | "project"
+  // batchEdits: the request whose batch review decided this call, the group size, how many verdicts
+  // were held, and why holds were cleared.
+  batchRequestID?: string
+  batchSize?: number
+  batchHeld?: number
+  batchVerdicts?: number
+  clearReason?: "message" | "interrupted" | "turn_ended" | "step_ended" | "rejected" | "verdict" | "failure"
+  clearedCount?: number
 }
 
 export function defaultDiagnosticsPath(): string {
