@@ -259,6 +259,8 @@ export class OpenCodeClientAdapter implements ReviewerClient {
     prompt: string
     model: ReviewModel
     signal: AbortSignal
+    onTokens?(tokens: ReviewTokens): void
+    onUsage?(usage: ReviewUsage): void
     ask?: boolean
     batch?: boolean
   }): Promise<unknown> {
@@ -287,6 +289,9 @@ export class OpenCodeClientAdapter implements ReviewerClient {
         : `${input.prompt}\n\nReturn only one JSON object without Markdown fences with exactly these keys: "decision" (${decisionChoices(input.ask)}), "reasonCode" (lower_snake_case), and "reason" (one sentence).`
       const result = unwrapData(await this.client.session.generate({ sessionID, prompt: strictPrompt }, { signal: input.signal }))
       if (!isRecord(result) || typeof result.text !== "string") throw new Error("OpenCode reviewer returned no text output")
+      // session.generate reports the call's tokens and cost beside the text, in the same shape
+      // as an assistant message. Report them before parsing, so a bad verdict is still counted.
+      reportGenerateUsage(result, input)
       return JSON.parse(result.text)
     } finally {
       input.signal.removeEventListener("abort", abortRemote)
@@ -331,6 +336,24 @@ function reportTokens(value: unknown, onTokens: ((tokens: ReviewTokens) => void)
 // Listing the reviewer session's messages instead would also catch aborted
 // turns, but OpenCode 1.18 rejects that listing with a 400: it cannot decode
 // the json_schema format stored on the review's own user message.
+function reportGenerateUsage(
+  result: Record<string, unknown>,
+  input: { onTokens?(tokens: ReviewTokens): void; onUsage?(usage: ReviewUsage): void },
+): void {
+  if (!isRecord(result.tokens)) return
+  const tokens = result.tokens
+  const cache = isRecord(tokens.cache) ? tokens.cache : {}
+  const counted = {
+    input: count(tokens.input),
+    output: count(tokens.output),
+    reasoning: count(tokens.reasoning),
+    cache: { read: count(cache.read), write: count(cache.write) },
+  }
+  input.onTokens?.(counted)
+  const cost = typeof result.cost === "number" && Number.isFinite(result.cost) ? result.cost : undefined
+  input.onUsage?.(cost === undefined ? { turns: 1, tokens: counted } : { turns: 1, tokens: counted, cost })
+}
+
 function sumUsage(messages: unknown[]): ReviewUsage | undefined {
   const usage: ReviewUsage = { turns: 0, tokens: { input: 0, output: 0, reasoning: 0, cache: { read: 0, write: 0 } } }
   let cost: number | undefined

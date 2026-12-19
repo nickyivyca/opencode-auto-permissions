@@ -50,6 +50,57 @@ describe("OpenCodeClientAdapter", () => {
     expect(calls[3]?.input).toEqual({ sessionID: "ses_parent", requestID: "per_1", decision: "once" })
   })
 
+  test("reports the tokens and cost that V2 session.generate returns", async () => {
+    const tokens = { input: 1200, output: 40, reasoning: 90, cache: { read: 3000, write: 0 } }
+    const adapter = new OpenCodeClientAdapter({
+      session: {
+        create: async () => ({ data: { id: "ses_review" } }),
+        // A verdict the parser will refuse: usage must be reported before parsing.
+        generate: async () => ({ data: { text: "not json", tokens, cost: 0.0004 } }),
+        remove: async () => {},
+        interrupt: async () => {},
+      },
+      permission: { list: async () => [], reply: async () => {} },
+    })
+    const seen: { tokens?: unknown; usage?: unknown } = {}
+
+    await expect(adapter.generate({
+      prompt: "review",
+      model: { providerID: "example", id: "luna-5.6" },
+      parentSessionID: "ses_parent",
+      signal: new AbortController().signal,
+      onTokens: (reported) => { seen.tokens = reported },
+      onUsage: (reported) => { seen.usage = reported },
+    })).rejects.toThrow()
+
+    expect(seen.tokens).toEqual(tokens)
+    expect(seen.usage).toEqual({ turns: 1, tokens, cost: 0.0004 })
+  })
+
+  test("reports no V2 usage when session.generate returns no tokens", async () => {
+    const adapter = new OpenCodeClientAdapter({
+      session: {
+        create: async () => ({ id: "ses_review" }),
+        generate: async () => ({ text: '{"decision":"allow","reasonCode":"safe","reason":"Safe operation."}' }),
+        remove: async () => {},
+        interrupt: async () => {},
+      },
+      permission: { list: async () => [], reply: async () => {} },
+    })
+    let calls = 0
+
+    await adapter.generate({
+      prompt: "review",
+      model: { providerID: "example", id: "luna-5.6" },
+      parentSessionID: "ses_parent",
+      signal: new AbortController().signal,
+      onTokens: () => { calls++ },
+      onUsage: () => { calls++ },
+    })
+
+    expect(calls).toBe(0)
+  })
+
   test("keeps the read tool available for OpenCode free-tier reviewer requests", async () => {
     const calls: Array<{ method: string; input: any }> = []
     const adapter = new OpenCodeClientAdapter({

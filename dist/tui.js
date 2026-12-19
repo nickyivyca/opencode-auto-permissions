@@ -1188,6 +1188,7 @@ Return only one JSON object without Markdown fences with exactly these keys: "de
       const result = unwrapData(await this.client.session.generate({ sessionID, prompt: strictPrompt }, { signal: input.signal }));
       if (!isRecord3(result) || typeof result.text !== "string")
         throw new Error("OpenCode reviewer returned no text output");
+      reportGenerateUsage(result, input);
       return JSON.parse(result.text);
     } finally {
       input.signal.removeEventListener("abort", abortRemote);
@@ -1231,6 +1232,21 @@ function reportTokens(value, onTokens) {
   if (![input, output, read, write].every((count) => typeof count === "number"))
     return;
   onTokens({ input, output, ...typeof reasoning === "number" ? { reasoning } : {}, cache: { read, write } });
+}
+function reportGenerateUsage(result, input) {
+  if (!isRecord3(result.tokens))
+    return;
+  const tokens = result.tokens;
+  const cache = isRecord3(tokens.cache) ? tokens.cache : {};
+  const counted = {
+    input: count(tokens.input),
+    output: count(tokens.output),
+    reasoning: count(tokens.reasoning),
+    cache: { read: count(cache.read), write: count(cache.write) }
+  };
+  input.onTokens?.(counted);
+  const cost = typeof result.cost === "number" && Number.isFinite(result.cost) ? result.cost : undefined;
+  input.onUsage?.(cost === undefined ? { turns: 1, tokens: counted } : { turns: 1, tokens: counted, cost });
 }
 function sumUsage(messages) {
   const usage = { turns: 0, tokens: { input: 0, output: 0, reasoning: 0, cache: { read: 0, write: 0 } } };
