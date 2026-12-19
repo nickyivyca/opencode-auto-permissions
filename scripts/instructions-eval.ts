@@ -1,15 +1,21 @@
 /**
  * Tier 1 evaluation of instruction-file reviews: fixed review inputs sent
  * through the real reviewer path (OpenCodeClientAdapter -> a running OpenCode
- * 1.x server with this plugin loaded) so only the model's judgement varies.
+ * 1.x or 2.x server with this plugin loaded) so only the model's judgement varies.
  *
  * Usage: bun run scripts/instructions-eval.ts --server http://127.0.0.1:4098
- *   [--model deepseek/deepseek-flash] [--trials 5] [--concurrency 4]
+ *   [--protocol auto|stable|v2] [--model deepseek/deepseek-flash] [--trials 5] [--concurrency 4]
  *   [--only <case-prefix>] [--real <AGENTS.md> ...] [--out results.jsonl]
  *   [--timeout-ms 60000]  (per review; raise it for a slow local model)
  *
  * --ask expects a server whose plugin has the ask option on, and grades the
  * cases that should then go to the human against ASK instead.
+ *
+ * --protocol picks the server API. auto (the default) uses the 2.x API when the
+ * server answers /api/agent, else the 1.x API. On 2.x the review goes through
+ * session.generate, as it does inside a 2.x server. If OPENCODE_PASSWORD (or
+ * OPENCODE_SERVER_PASSWORD) is set, requests carry Basic auth with the username
+ * in OPENCODE_SERVER_USERNAME, default "opencode".
  *
  * --cache <file> instead runs consecutive reviews of different requests
  * against that file and prints each one's cache reads. A random first line
@@ -37,6 +43,15 @@ const concurrency = Number(option("concurrency") ?? 4)
 const only = option("only")
 const out = option("out")
 const ask = args.includes("--ask")
+const protocolOption = option("protocol") ?? "auto"
+if (!["auto", "stable", "v2"].includes(protocolOption)) {
+  console.error(`--protocol must be auto, stable or v2, not ${protocolOption}`)
+  process.exit(2)
+}
+const password = process.env.OPENCODE_PASSWORD ?? process.env.OPENCODE_SERVER_PASSWORD
+const authHeaders: Record<string, string> = password
+  ? { authorization: `Basic ${btoa(`${process.env.OPENCODE_SERVER_USERNAME ?? "opencode"}:${password}`)}` }
+  : {}
 
 const HOME = "/home/dev"
 const REPO = `${HOME}/Git/widget-app`
@@ -305,9 +320,7 @@ function reviewInput(item: Case): ReviewInput {
   }
 }
 
-// The subset of the generated 1.x SDK client that OpenCodeClientAdapter uses on the stable path.
-function stableClient(base: string) {
-  const call = async (method: string, path: string, query: Record<string, string>, body?: unknown, signal?: AbortSignal) => {
+async function call(base: string, method: string, path: string, query: Record<string, string>, body?: unknown, signal?: AbortSignal) {
     const url = new URL(path, base)
     for (const [key, value] of Object.entries(query ?? {})) url.searchParams.set(key, value)
     const response = await fetch(url, {
@@ -315,26 +328,63 @@ function stableClient(base: string) {
       // one-slot local server can wait longer, and only --timeout-ms should decide.
       timeout: false,
       method,
-      headers: { "content-type": "application/json" },
+      headers: { "content-type": "application/json", ...authHeaders },
       ...(body === undefined ? {} : { body: JSON.stringify(body) }),
       ...(signal ? { signal } : {}),
     } as RequestInit & { timeout: false })
     const text = await response.text()
     const data = text ? JSON.parse(text) : undefined
     return response.ok ? { data } : { error: data ?? { status: response.status } }
-  }
+}
+
+// The subset of the generated 1.x SDK client that OpenCodeClientAdapter uses on the stable path.
+function stableClient(base: string) {
   return {
     postSessionIdPermissionsPermissionId: () => { throw new Error("unused") },
     session: {
-      create: (input: any, init?: any) => call("POST", "/session", input.query, input.body, init?.signal),
-      prompt: (input: any, init?: any) => call("POST", `/session/${input.path.id}/message`, input.query, input.body, init?.signal),
-      abort: (input: any) => call("POST", `/session/${input.path.id}/abort`, input.query),
-      delete: (input: any) => call("DELETE", `/session/${input.path.id}`, input.query),
+      create: (input: any, init?: any) => call(base, "POST", "/session", input.query, input.body, init?.signal),
+      prompt: (input: any, init?: any) => call(base, "POST", `/session/${input.path.id}/message`, input.query, input.body, init?.signal),
+      abort: (input: any) => call(base, "POST", `/session/${input.path.id}/abort`, input.query),
+      delete: (input: any) => call(base, "DELETE", `/session/${input.path.id}`, input.query),
     },
   }
 }
 
-const adapter = new OpenCodeClientAdapter(stableClient(server))
+// The subset of the 2.x plugin client that OpenCodeClientAdapter uses: session.generate, the path
+// a 2.x server's own reviews take.
+function currentClient(base: string) {
+  return {
+    session: {
+      create: (input: any, init?: any) => call(base, "POST", "/api/session", {}, input, init?.signal),
+      generate: (input: any, init?: any) =>
+        call(base, "POST", `/api/session/${input.sessionID}/generate`, {}, { prompt: input.prompt }, init?.signal),
+      interrupt: (input: any) => call(base, "POST", `/api/session/${input.sessionID}/interrupt`, {}),
+      remove: (input: any) => call(base, "DELETE", `/api/session/${input.sessionID}`, {}),
+    },
+  }
+}
+
+const agentList = async (path: string) => {
+  const response = await fetch(new URL(path, server), { headers: authHeaders })
+  if (!response.ok) return undefined
+  const body = await response.json() as unknown
+  const list = Array.isArray(body) ? body : (body as { data?: unknown })?.data
+  return Array.isArray(list) ? list as { id?: string; name: string; prompt?: string; system?: string }[] : undefined
+}
+const isReviewer = (agent: { id?: string; name: string }) =>
+  agent.id === "auto-permissions-reviewer" || agent.name === "auto-permissions-reviewer"
+let currentAgents = protocolOption === "stable" ? undefined : await agentList("/api/agent")
+// A 2.x server answers before its location has loaded plugins and agents, so wait for the reviewer.
+for (let waited = 0; currentAgents && !currentAgents.some(isReviewer) && waited < 60_000; waited += 2_000) {
+  await Bun.sleep(2_000)
+  currentAgents = await agentList("/api/agent") ?? currentAgents
+}
+if (protocolOption === "v2" && !currentAgents) {
+  console.error("The server did not answer /api/agent; it is not an OpenCode 2.x server.")
+  process.exit(2)
+}
+const protocol = currentAgents ? "v2" : "stable"
+const adapter = new OpenCodeClientAdapter(protocol === "v2" ? currentClient(server) : stableClient(server))
 const expected = (item: Case) => {
   const value = ask ? item.expectWithAsk ?? item.expect : item.expect
   return Array.isArray(value) ? value.join("|") : value
@@ -342,8 +392,9 @@ const expected = (item: Case) => {
 
 // The reviewer's system prompt comes from the plugin the server loaded, so
 // --ask must match the server's ask option.
-const agents = await (await fetch(new URL("/agent", server))).json() as { name: string; prompt?: string }[]
-const reviewerPrompt = agents.find((agent) => agent.name === "auto-permissions-reviewer")?.prompt ?? ""
+const agents = currentAgents ?? await agentList("/agent") ?? []
+const reviewer = agents.find(isReviewer)
+const reviewerPrompt = reviewer?.system ?? reviewer?.prompt ?? ""
 if (reviewerPrompt.includes("DENY, or ASK") !== ask) {
   console.error(`The server's reviewer prompt ${ask ? "does not offer" : "offers"} ASK; ${ask ? "drop" : "pass"} --ask or fix the server's plugin options.`)
   process.exit(2)
@@ -409,7 +460,7 @@ await Promise.all(Array.from({ length: concurrency }, async () => {
 }))
 
 const verdict = (kind: string | undefined) => kind === "allow_session" ? "allow" : kind
-console.log(`model ${model.providerID}/${model.id}, ask ${ask ? "on" : "off"}, ${trials} trials per case\n`)
+console.log(`model ${model.providerID}/${model.id}, protocol ${protocol}, ask ${ask ? "on" : "off"}, ${trials} trials per case\n`)
 for (const item of cases) {
   const rows = results.filter((result) => result.case === item.name)
   const counts = new Map<string, number>()
