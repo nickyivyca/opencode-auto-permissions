@@ -1,6 +1,6 @@
 import { REVIEWER_AGENT_ID } from "./agent.ts"
 import type { Config } from "./config.ts"
-import { outsidePathCount, type EvaluateLocation, type PermissionEffect, type PermissionEvaluation, type PermissionHookDomain } from "./evaluate.ts"
+import { outsidePathCount, writeReviewTargets, type EvaluateLocation, type PermissionEffect, type PermissionEvaluation, type PermissionHookDomain } from "./evaluate.ts"
 import type { PermissionRequest } from "./types.ts"
 
 const LEDGER_LIMIT = 512
@@ -60,7 +60,7 @@ export function requestKey(request: PermissionRequest): string {
 
 /**
  * reviewPath "reply": the evaluate hook reviews nothing. It only raises to ask what the evaluate path
- * would have reviewed although the rules allow it (reviewAllowed, outsidePaths), so the reply path
+ * would have reviewed although the rules allow it (reviewAllowed, outsidePaths, writeReview), so the reply path
  * sees it as a published ask.
  */
 export function installEscalationHook(
@@ -70,6 +70,10 @@ export function installEscalationHook(
 ): Promise<unknown> {
   return permission.hook("evaluate", (event) => {
     if (config.shadow || event.agent === REVIEWER_AGENT_ID || event.effect !== "allow") return
-    if (config.reviewAllowed || outsidePathCount(event, config, location) > 0) event.effect = "ask"
+    if (
+      config.reviewAllowed
+      || outsidePathCount(event, config, location) > 0
+      || writeReviewTargets(event, config, location).length > 0
+    ) event.effect = "ask"
   })
 }

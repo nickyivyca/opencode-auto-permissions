@@ -85,9 +85,11 @@ export class OpenCodeClientAdapter implements ReviewerClient {
     onUsage?(usage: ReviewUsage): void
     ask?: boolean
     batch?: boolean
+    read?: boolean
   }): Promise<unknown> {
     if (typeof this.client.session?.generate === "function") return this.generateCurrent(input)
     if (input.batch) throw new Error("Batch review needs the OpenCode 2.x session API")
+    if (input.read) throw new Error("File reads need the OpenCode 2.x session API")
     const stable = typeof this.client.postSessionIdPermissionsPermissionId === "function"
     const session = stable ? this.client.session : (this.client.v2?.session ?? this.client.session)
     if (!session || typeof session.create !== "function" || typeof session.prompt !== "function") {
@@ -263,6 +265,7 @@ export class OpenCodeClientAdapter implements ReviewerClient {
     onUsage?(usage: ReviewUsage): void
     ask?: boolean
     batch?: boolean
+    read?: boolean
   }): Promise<unknown> {
     await mkdir(REVIEWER_DIRECTORY, { recursive: true })
     let sessionID: string | undefined
@@ -286,7 +289,7 @@ export class OpenCodeClientAdapter implements ReviewerClient {
       sessionID = session.id
       const strictPrompt = input.batch
         ? `${input.prompt}\n\nReturn only one JSON object without Markdown fences with exactly one key, "verdicts": a list with one object per call, each with exactly these keys: "callID" (copied from the request), "decision" (${decisionChoices(input.ask)}), "reasonCode" (lower_snake_case), and "reason" (one sentence).`
-        : `${input.prompt}\n\nReturn only one JSON object without Markdown fences with exactly these keys: "decision" (${decisionChoices(input.ask)}), "reasonCode" (lower_snake_case), and "reason" (one sentence).`
+        : `${input.prompt}\n\nReturn only one JSON object without Markdown fences with exactly these keys: "decision" (${decisionChoices(input.ask)}), "reasonCode" (lower_snake_case), and "reason" (one sentence).${input.read ? ' To read listed files first, return instead {"decision": "read", "paths": [paths copied from the file list]}.' : ""}`
       const result = unwrapData(await this.client.session.generate({ sessionID, prompt: strictPrompt }, { signal: input.signal }))
       if (!isRecord(result) || typeof result.text !== "string") throw new Error("OpenCode reviewer returned no text output")
       // session.generate reports the call's tokens and cost beside the text, in the same shape

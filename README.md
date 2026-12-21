@@ -204,6 +204,23 @@ OpenCode 2.x creates all tool calls of an assistant message before it runs them,
 
 Every write still gets exactly one verdict from the reviewer model, and a held verdict is never applied to another call. Held verdicts are dropped when the session gets new input (a message the human types mid-turn included), on an abort, on any deny or ask verdict or rejected ask in the session, at the end of the message's step, and after `batchHoldMs`. If any call in a group gets deny or ask, none of the group's allows is held. If the human answers the first ask while the group review runs, the review is cancelled and nothing is held. Requests the managed policy marks `required` never reach the reviewer. Edits to different files, edits in different messages, and `patch` calls are not grouped. Without an event stream to clear holds, batching stays off.
 
+### OpenCode 2.x: reading the files a command names (`readFiles`)
+
+The reviewer normally sees only the command text, so `python3 build.py` is judged by the file name. With `readFiles: true`, the review prompt also lists the files the request names, by path and size only:
+
+- for a shell command, each word that is an existing regular file, resolved against the call's `workdir` (else the session folder), `~` expanded; words with `$`, backticks or globs are skipped, because the plugin does not run the shell;
+- for an edit, the file being edited, if it exists.
+
+The reviewer may answer `{"decision": "read", "paths": [...]}` with paths copied from that list. The plugin then reads one page of each (the limits of OpenCode 2.x's own read tool: 2000 lines or 50 KB, lines cut at 2000 characters; a file with a NUL byte near its start is shown as binary) and asks once more, with the first prompt unchanged so the provider's prompt cache covers it. The second answer must be a decision. The reviewer is told to read any script the command runs or sources, and not to read plain data files. A path that was not offered makes the verdict invalid.
+
+Files that may hold secrets are listed as not readable and never read: owner-only files (no group or other read permission), files under `.ssh`, `.aws`, `.gnupg`, `.kube`, `.docker`, `.env` files, keys and certificates, and names with a part such as `auth`, `secret`, `token`, `password`, `credentials` or `key`. Diagnostics record counts only (`files_read`: offered, withheld, read, bytes), never paths. The usage ledger line sums both requests. 1.x has no read round.
+
+Limits: the file can change between the review and the run; scripts a script calls are not followed; paths built at run time are not resolved.
+
+### OpenCode 2.x: reviewing allowed writes (`writeReview`)
+
+With `writeReview: true`, a write or edit the rules already allow is still reviewed unless every file it touches has an extension in `writeReviewSkip` (default: `.md .markdown .txt .rst .adoc .csv .tsv .log .png .jpg .jpeg .gif .webp`, files no program runs). These are reviewed whatever their extension: `AGENTS.md`, `CLAUDE.md`, `CONTEXT.md`, `SKILL.md`, anything under a `.opencode` or `.claude` folder or the global config directory, the files named in `instructions`, and paths matching `writeReviewAlways`. The request is reviewed like an ask, so an allow verdict keeps it allowed and a deny blocks it. The reviewer is told to judge what running or loading the result would do. With `reviewPath: "reply"` the write is raised to ask and reviewed on the reply path.
+
 ## Choosing Rules
 
 Use OpenCode's three permission outcomes deliberately:
@@ -241,6 +258,11 @@ The plugin tuple accepts these options:
 | `reviewPath` | `"evaluate"` | OpenCode 2.x only: `"evaluate"`, `"reply"` or `"auto"`. Use `"reply"` or `"auto"` when a later evaluate hook (a distribution's "post" plugin) can turn the reviewer's allow back into ask. See [A later hook that overrides the verdict](#opencode-2x-a-later-hook-that-overrides-the-verdict-reviewpath). |
 | `trustedPaths` | unset (off) | OpenCode 2.x, `may-allow` only. `true` reads the `trusted-paths.json` files; a list of `{ "path": glob, "effect": "allow" \| "ask" }` is used first, then the files. An `external_directory` request whose every folder is inside an `allow` entry is allowed without a model call. See [Trusted folders](#opencode-2x-trusted-folders-trustedpaths). |
 | `batchEdits` | `"same-file"` | OpenCode 2.x server only. `"same-file"`: the first edit ask reviews the turn's other edits to the same file in the same model call, and their allow verdicts are held until their asks arrive. `false`: one review per ask. See [One review for a turn's edits to one file](#opencode-2x-one-review-for-a-turns-edits-to-one-file-batchedits). |
+| `readFiles` | `false` | OpenCode 2.x server only. List the files a shell command names (and an edit's target) in the review prompt; the reviewer may read one page of some before deciding. Secret-looking and owner-only files are never read. See [Reading the files a command names](#opencode-2x-reading-the-files-a-command-names-readfiles). |
+| `readFilesMax` | `8` | Files listed per request, from 1 to 32. |
+| `writeReview` | `false` | OpenCode 2.x only. Review writes and edits the rules allow, except files whose extension is in `writeReviewSkip`. See [Reviewing allowed writes](#opencode-2x-reviewing-allowed-writes-writereview). |
+| `writeReviewSkip` | prose, data and image extensions | Lower-case extensions with the dot. Replaces the default list. |
+| `writeReviewAlways` | `[]` | Wildcard paths (`~` expanded) reviewed even when their extension is skipped. |
 | `batchHoldMs` | `300000` | How long a held batch verdict stays usable, from 1,000 to 3,600,000 milliseconds. Holds are also dropped at the end of the step and on new input, abort, deny, ask or reject. |
 | `globalConfigDir` | OpenCode's | The global config directory used to find the global `AGENTS.md` and the `trusted-paths.json` files. Defaults to `OPENCODE_CONFIG_DIR`, else `$XDG_CONFIG_HOME/opencode`. For a distribution that keeps its config elsewhere. |
 | `maxOutputTokens` | unset | Output-token cap for the reviewer's own requests, from 64 to 1,000,000, set through OpenCode's `chat.params` hook (1.x) or session `generate` hook (2.x) for the reviewer agent only. It covers both model attempts (the fallback runs as the reviewer agent too) and never changes other agents. Use it with a slow local model, where one runaway review would otherwise hold the server for the model's whole output limit. A cut-off reply is an invalid decision, so it fails closed. |

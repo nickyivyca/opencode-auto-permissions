@@ -9,6 +9,14 @@ const MAX_TIMEOUT_MS = 900_000
 const DEFAULT_USER_MESSAGE_COUNT = 8
 const DEFAULT_INSTRUCTIONS_MAX_CHARS = 64_000
 const DEFAULT_BATCH_HOLD_MS = 300_000
+const DEFAULT_READ_FILES_MAX = 8
+// writeReview: files no program runs and no agent reads as instructions. Instruction files and
+// agent folders are reviewed anyway (see writeReviewTargets in evaluate.ts).
+export const DEFAULT_WRITE_REVIEW_SKIP = [
+  ".md", ".markdown", ".txt", ".rst", ".adoc",
+  ".csv", ".tsv", ".log",
+  ".png", ".jpg", ".jpeg", ".gif", ".webp",
+]
 
 export interface Config {
   model: ReviewModel | undefined
@@ -57,6 +65,18 @@ export interface Config {
   batchEdits: "same-file" | false
   // How long a held verdict stays usable.
   batchHoldMs: number
+  // 2.x server. Offer the reviewer the files a shell command names (and an edit's target file), by
+  // path and size; it may ask to read some before deciding. Off by default.
+  readFiles: boolean
+  // At most this many files offered per request.
+  readFilesMax: number
+  // 2.x evaluate hook. Review writes and edits the rules already allow, except files whose extension
+  // is in writeReviewSkip. Off by default.
+  writeReview: boolean
+  // Lower-case extensions with the dot. Replaces the default list when given.
+  writeReviewSkip: string[]
+  // Wildcard paths (OpenCode style, `~` expanded) reviewed even when their extension is skipped.
+  writeReviewAlways: string[]
 }
 
 export function parseConfig(options: Readonly<Record<string, unknown>>): Config {
@@ -102,7 +122,28 @@ export function parseConfig(options: Readonly<Record<string, unknown>>): Config 
     trustedPaths: parseTrustedPaths(options.trustedPaths),
     batchEdits: parseBatchEdits(options.batchEdits),
     batchHoldMs: boundedInteger(options.batchHoldMs, DEFAULT_BATCH_HOLD_MS, 1_000, 3_600_000, "batchHoldMs"),
+    readFiles: parseBoolean(options.readFiles, "readFiles"),
+    readFilesMax: boundedInteger(options.readFilesMax, DEFAULT_READ_FILES_MAX, 1, 32, "readFilesMax"),
+    writeReview: parseBoolean(options.writeReview, "writeReview"),
+    writeReviewSkip: parseExtensions(options.writeReviewSkip),
+    writeReviewAlways: parseStringList(options.writeReviewAlways, "writeReviewAlways").map((path) => expandRulePath(path)),
   }
+}
+
+function parseExtensions(value: unknown): string[] {
+  if (value === undefined) return [...DEFAULT_WRITE_REVIEW_SKIP]
+  if (!Array.isArray(value) || !value.every((item) => typeof item === "string" && /^\.[A-Za-z0-9_.+-]+$/.test(item))) {
+    throw new Error('Auto Permissions writeReviewSkip must be a list of extensions such as ".md"')
+  }
+  return value.map((item) => item.toLowerCase())
+}
+
+function parseStringList(value: unknown, name: string): string[] {
+  if (value === undefined) return []
+  if (!Array.isArray(value) || !value.every((item) => typeof item === "string" && item.length > 0)) {
+    throw new Error(`Auto Permissions ${name} must be a list of non-empty strings`)
+  }
+  return [...value]
 }
 
 function parseOutsidePaths(value: unknown): OutsidePathRule[] | undefined {

@@ -14,7 +14,8 @@ import {
   renderInstructions,
 } from "./instructions.ts"
 import { applyDeterministicPolicy } from "./policy.ts"
-import { buildBatchReviewPrompt, buildReviewPrompt } from "./prompt.ts"
+import { buildBatchReviewPrompt, buildReadFollowUp, buildReviewPrompt } from "./prompt.ts"
+import { findNamedFiles, pageBytes, readOffered, renderPages, type NamedFile } from "./named-files.ts"
 import type {
   Decision,
   PermissionProtocol,
@@ -26,7 +27,7 @@ import type {
   ReviewerClient,
   RuntimeContext,
 } from "./types.ts"
-import { parseBatchDecisions, parseDecision } from "./verdict.ts"
+import { parseBatchDecisions, parseDecision, parseDecisionOrRead } from "./verdict.ts"
 import { describeError, failureCategory, writeDiagnostic } from "./diagnostics.ts"
 import { writeUsage, type UsageRecord } from "./usage.ts"
 import { requestKey, type SettledLedger } from "./reply-path.ts"
@@ -96,12 +97,12 @@ export function createDecider(
   const sharedReviewController = new AbortController()
   const batch = config.batchEdits === "same-file" ? options.batch : undefined
   const decideOne = async (request: PermissionRequest, signal: AbortSignal): Promise<DecisionOutcome | undefined> => {
-    const input = await withInstructions(
+    const input = await withNamedFiles(context, config, await withInstructions(
       context,
       config,
       request,
       await collectReviewInput(context, request, config.userMessageCount),
-    )
+    ))
     if (signal.aborted) return undefined
 
     const policyDecision = applyDeterministicPolicy(input)
@@ -592,15 +593,41 @@ async function withInstructions(
   return { ...input, context: { ...input.context, instructions: rendered.text } }
 }
 
+/**
+ * readFiles (2.x server only): the files a shell command names, or an edit's target file. Offered by
+ * path and size; the reviewer may read some before deciding (see singleModelDecision).
+ */
+async function withNamedFiles(context: RuntimeContext, config: Config, input: ReviewInput): Promise<ReviewInput> {
+  if (!config.readFiles || context.instructionLayout !== "v2") return input
+  const { action, resources, toolInput } = input.request
+  const tool = isRecord(toolInput) ? toolInput : {}
+  let files: NamedFile[] = []
+  if (action === "shell" || action === "bash") {
+    const command = typeof tool.command === "string" ? tool.command : resources.join("\n")
+    const cwd = typeof tool.workdir === "string" ? tool.workdir : input.context.directory
+    files = await findNamedFiles(command, cwd, config.readFilesMax)
+  } else if (action === "edit") {
+    const quoted = resources.map((path) => `'${path.replaceAll("'", "'\\''")}'`).join(" ")
+    files = await findNamedFiles(quoted, input.context.directory, config.readFilesMax)
+  }
+  return files.length ? { ...input, files } : input
+}
+
 /** What one model review asks for and how its reply is read. */
 interface ReviewSpec<T> {
   prompt: string
   parse(structured: unknown): T | null
   batch?: { size: number }
+  // readFiles: the offered files. The first answer may then be a read request.
+  files?: NamedFile[]
 }
 
 function singleReview(input: ReviewInput, config: Config): ReviewSpec<Decision> {
-  return { prompt: buildReviewPrompt(input), parse: (structured) => parseDecision(structured, { ask: config.ask }) }
+  return {
+    prompt: buildReviewPrompt(input),
+    parse: (structured) => parseDecision(structured, { ask: config.ask }),
+    ...(input.files?.some((file) => !file.withheld) ? { files: input.files } : {}),
+  }
 }
 
 function modelDecision(
@@ -666,7 +693,8 @@ async function modelReview<T>(
     }
     const onUsage = config.usagePath
       ? (reported: ReviewUsage) => {
-          usage = reported
+          // A file-read review makes two requests in one attempt: the ledger line sums them.
+          usage = usage ? addUsage(usage, reported) : reported
           recordUsage()
         }
       : undefined
@@ -674,7 +702,7 @@ async function modelReview<T>(
       let tokens: ReviewTokens | undefined
       const decision = await singleModelDecision(client, config, input, parentSignal, model, (reported) => {
         tokens = reported
-      }, onUsage, spec)
+      }, onUsage, spec, requestID)
       outcome = "decision"
       recordUsage()
       writeDiagnostic(config.diagnosticsPath, {
@@ -714,6 +742,7 @@ async function singleModelDecision<T>(
   onTokens: (tokens: ReviewTokens) => void,
   onUsage: ((usage: ReviewUsage) => void) | undefined,
   spec: ReviewSpec<T>,
+  requestID?: string,
 ): Promise<T> {
   const timeout = new AbortController()
   const timer = setTimeout(() => timeout.abort("review timed out"), config.timeoutMs)
@@ -727,19 +756,39 @@ async function singleModelDecision<T>(
 
   try {
     if (parentSignal.aborted) abort()
+    const ask = (prompt: string, read: boolean) => Promise.race([aborted, client.generate({
+      prompt,
+      model,
+      parentSessionID: input.context.rootSessionID,
+      ...(input.context.directory ? { location: { directory: input.context.directory } } : {}),
+      signal: timeout.signal,
+      onTokens,
+      ...(onUsage ? { onUsage } : {}),
+      ...(config.ask ? { ask: true } : {}),
+      ...(spec.batch ? { batch: true } : {}),
+      ...(read ? { read: true } : {}),
+    })])
     let structured: unknown
     try {
-      structured = await Promise.race([aborted, client.generate({
-        prompt: spec.prompt,
-        model,
-        parentSessionID: input.context.rootSessionID,
-        ...(input.context.directory ? { location: { directory: input.context.directory } } : {}),
-        signal: timeout.signal,
-        onTokens,
-        ...(onUsage ? { onUsage } : {}),
-        ...(config.ask ? { ask: true } : {}),
-        ...(spec.batch ? { batch: true } : {}),
-      })])
+      structured = await ask(spec.prompt, Boolean(spec.files))
+      if (spec.files) {
+        const readable = spec.files.filter((file) => !file.withheld).map((file) => file.path)
+        const first = parseDecisionOrRead(structured, readable, { ask: config.ask })
+        if (first?.kind === "read") {
+          const pages = await readOffered(first.paths, spec.files)
+          writeDiagnostic(config.diagnosticsPath, {
+            timestamp: new Date().toISOString(),
+            event: "files_read",
+            ...(requestID ? { requestID } : {}),
+            sessionID: input.context.rootSessionID,
+            filesOffered: spec.files.length,
+            filesWithheld: spec.files.length - readable.length,
+            filesRead: pages.length,
+            readBytes: pageBytes(pages),
+          })
+          structured = await ask(buildReadFollowUp(spec.prompt, first.paths, renderPages(pages)), false)
+        }
+      }
     } catch (error) {
       if (timeout.signal.aborted && !parentSignal.aborted) throw new Error("Permission review timed out")
       throw error
@@ -752,6 +801,24 @@ async function singleModelDecision<T>(
     timeout.signal.removeEventListener("abort", rejectOnAbort)
     parentSignal.removeEventListener("abort", abort)
   }
+}
+
+function addUsage(left: ReviewUsage, right: ReviewUsage): ReviewUsage {
+  const cost = left.cost === undefined && right.cost === undefined ? undefined : (left.cost ?? 0) + (right.cost ?? 0)
+  return {
+    turns: left.turns + right.turns,
+    tokens: {
+      input: left.tokens.input + right.tokens.input,
+      output: left.tokens.output + right.tokens.output,
+      reasoning: left.tokens.reasoning + right.tokens.reasoning,
+      cache: { read: left.tokens.cache.read + right.tokens.cache.read, write: left.tokens.cache.write + right.tokens.cache.write },
+    },
+    ...(cost === undefined ? {} : { cost }),
+  }
+}
+
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === "object" && value !== null && !Array.isArray(value)
 }
 
 function isDecision(value: unknown): value is Decision {

@@ -52,6 +52,35 @@ export function parseBatchDecisions(
   return decisions
 }
 
+/** readFiles: a first-round answer asking to read some of the offered files before deciding. */
+export interface ReadRequest {
+  kind: "read"
+  paths: string[]
+}
+
+const MAX_READ_PATHS = 8
+
+/**
+ * A first-round answer: a decision, or a read request naming only offered, readable paths. A read
+ * request with any other path, or with none, is invalid, like any malformed verdict.
+ */
+export function parseDecisionOrRead(
+  value: unknown,
+  readable: ReadonlyArray<string>,
+  options: { ask?: boolean } = {},
+): Decision | ReadRequest | null {
+  if (isRecord(value) && value.decision === "read") {
+    const keys = Object.keys(value)
+    if (!keys.includes("paths") || keys.some((key) => !["decision", "paths", "reason", "reasonCode"].includes(key))) return null
+    const paths = value.paths
+    if (!Array.isArray(paths) || paths.length === 0 || paths.length > MAX_READ_PATHS) return null
+    const allowed = new Set(readable)
+    if (!paths.every((path): path is string => typeof path === "string" && allowed.has(path))) return null
+    return { kind: "read", paths: [...new Set(paths)] }
+  }
+  return parseDecision(value, options)
+}
+
 function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null && !Array.isArray(value)
 }

@@ -52,6 +52,8 @@ export interface ReviewInput {
   }
   // See PermissionRequest.toolConditions. Rendered as its own prompt section.
   toolConditions?: string
+  // readFiles: files the command names (or an edit's target), offered by path and size.
+  files?: Array<{ path: string; bytes: number; withheld?: "may_hold_secrets" }>
   context: {
     rootSessionID: string
     directory?: string
@@ -133,6 +135,8 @@ export interface ReviewerClient {
     ask?: boolean
     // batchEdits: ask for a list of verdicts, one per callID.
     batch?: boolean
+    // readFiles: offer the read answer in the output format.
+    read?: boolean
   }): Promise<unknown>
   reply(input: {
     sessionID: string

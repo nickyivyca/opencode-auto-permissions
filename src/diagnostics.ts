@@ -26,6 +26,7 @@ export interface DiagnosticRecord {
     | "trusted_paths_invalid"
     | "batch_review"
     | "batch_cleared"
+    | "files_read"
   requestID?: string
   sessionID?: string
   // "v2-evaluate": decided inside OpenCode 2.x's permission evaluate hook, before anyone is asked.
@@ -66,8 +67,15 @@ export interface DiagnosticRecord {
   effectAfter?: "allow" | "ask" | "deny"
   required?: boolean
   // Evaluate hook: an allowed shell command escalated because path arguments left the scope.
-  escalatedBy?: "outside_path"
+  escalatedBy?: "outside_path" | "write_review"
   outsidePathCount?: number
+  // writeReview: how many files of the request were not on the skip list.
+  writeReviewCount?: number
+  // readFiles: files offered (withheld ones included), withheld, read, and bytes of text shown.
+  filesOffered?: number
+  filesWithheld?: number
+  filesRead?: number
+  readBytes?: number
   // Reply path: why a published ask was left to the human without a review.
   skipReason?: "required" | "settled_by_evaluate"
   // trustedPaths: which list and entry settled each folder ("global:2"); never the paths themselves.

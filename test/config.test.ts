@@ -1,5 +1,5 @@
 import { describe, expect, test } from "bun:test"
-import { parseConfig } from "../src/config.ts"
+import { DEFAULT_WRITE_REVIEW_SKIP, parseConfig } from "../src/config.ts"
 
 describe("parseConfig", () => {
   test("parses an arbitrary provider/model reference", () => {
@@ -26,6 +26,11 @@ describe("parseConfig", () => {
       trustedPaths: undefined,
       batchEdits: "same-file",
       batchHoldMs: 300_000,
+      readFiles: false,
+      readFilesMax: 8,
+      writeReview: false,
+      writeReviewSkip: DEFAULT_WRITE_REVIEW_SKIP,
+      writeReviewAlways: [],
     })
   })
 
