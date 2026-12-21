@@ -2,7 +2,7 @@ import type { ReviewModel } from "./types.ts"
 import { defaultDiagnosticsPath } from "./diagnostics.ts"
 
 const DEFAULT_TIMEOUT_MS = 30_000
-const MAX_TIMEOUT_MS = 300_000
+const MAX_TIMEOUT_MS = 900_000
 const DEFAULT_USER_MESSAGE_COUNT = 8
 
 export interface Config {

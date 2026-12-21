@@ -428,7 +428,7 @@ async function appendBounded(path, record) {
 
 // src/config.ts
 var DEFAULT_TIMEOUT_MS = 30000;
-var MAX_TIMEOUT_MS = 300000;
+var MAX_TIMEOUT_MS = 900000;
 var DEFAULT_USER_MESSAGE_COUNT = 8;
 function parseConfig(options) {
   const modelValue = options.model;
