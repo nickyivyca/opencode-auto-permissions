@@ -5,7 +5,7 @@ import { defaultDiagnosticsPath } from "./diagnostics.ts"
 import { defaultUsagePath } from "./usage.ts"
 
 const DEFAULT_TIMEOUT_MS = 30_000
-const MAX_TIMEOUT_MS = 300_000
+const MAX_TIMEOUT_MS = 900_000
 const DEFAULT_USER_MESSAGE_COUNT = 8
 const DEFAULT_INSTRUCTIONS_MAX_CHARS = 64_000
 const DEFAULT_BATCH_HOLD_MS = 300_000
