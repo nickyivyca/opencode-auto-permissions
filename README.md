@@ -239,6 +239,67 @@ For unattended multi-agent work, prefer `allow` for ordinary reads, edits, tests
 
 Avoid an all-`ask` configuration unless you are evaluating the plugin in `shadow` mode. It adds model latency to every tool call and makes reviewer outages affect routine work.
 
+### Example: a real OpenCode 2.x setup
+
+This is the maintainer's own server configuration. Paths are replaced with `true`, which writes the logs to the default place. Rules for other plugins' tools are left out. OpenCode adds these rules after its built-in ones (`*` allow, `*.env` read ask), and the last matching rule wins.
+
+```json
+{
+  "permissions": [
+    { "action": "shell", "resource": "*", "effect": "ask" },
+    { "action": "edit", "resource": "*", "effect": "allow" },
+    { "action": "edit", "resource": "*AGENTS.md", "effect": "ask" },
+    { "action": "edit", "resource": "*CLAUDE.md", "effect": "ask" },
+    { "action": "read", "resource": "*.env", "effect": "ask" },
+    { "action": "read", "resource": "*.env.*", "effect": "ask" },
+    { "action": "read", "resource": "*.env.example", "effect": "allow" },
+    { "action": "external_directory", "resource": "*", "effect": "ask" },
+    { "action": "external_directory", "resource": "/tmp/*", "effect": "allow" },
+    { "action": "external_directory", "resource": "/tmp/claude-*", "effect": "ask" }
+  ],
+  "plugins": [
+    {
+      "package": "opencode-auto-permissions",
+      "options": {
+        "model": "deepseek/deepseek-flash",
+        "mode": "may-allow",
+        "instructions": true,
+        "ask": true,
+        "sessionApprovals": false,
+        "readFiles": true,
+        "writeReview": true,
+        "outsidePaths": [
+          { "path": "/tmp/*", "effect": "allow" },
+          { "path": "/tmp/claude-*", "effect": "ask" }
+        ],
+        "debug": true,
+        "usage": true
+      }
+    }
+  ]
+}
+```
+
+`reviewPath` is not set, so the review runs in the evaluate hook (`"evaluate"`). `outsidePaths` acts only on shell commands the rules allow, so with `shell` set to `ask` it changes nothing here. With this configuration, a tool call goes through these steps:
+
+```mermaid
+flowchart TD
+    call(["Tool call"]) --> rules{"OpenCode rules<br>last match wins"}
+    rules -->|deny| blocked1["Blocked<br>no hook runs"]
+    rules -->|"allow: read, glob, grep, web,<br>paths under /tmp"| run1["Runs<br>no review, no card"]
+    rules -->|"allow: edit"| skip{"writeReview: every file<br>a skip-listed type, such as .md,<br>and not always reviewed?"}
+    skip -->|yes| run1
+    skip -->|no| review
+    rules -->|"ask: shell, paths outside the project,<br>AGENTS.md or CLAUDE.md edits,<br>.env reads"| review["Reviewer model in the evaluate hook<br>with instruction-file rules (instructions)<br>may read the files the request names (readFiles)"]
+    review -->|allow| run2["Runs<br>no card (may-allow)"]
+    review -->|deny| blocked2["Blocked before any card<br>the agent gets the reason"]
+    review -->|"ask: the human asked for something<br>an instruction-file rule forbids"| card["Card for the human"]
+    review -->|"review failed or timed out"| card
+    card --> human(["Human answers"])
+```
+
+An edit outside the project is checked twice: first as `external_directory` (an ask, so reviewed), then as `edit` (an allow, so it goes to the `writeReview` step). No later hook raises the reviewer's allow back to ask on this server. If your distribution adds one, see [`reviewPath`](#opencode-2x-a-later-hook-that-overrides-the-verdict-reviewpath).
+
 ## Configuration
 
 The plugin tuple accepts these options:
