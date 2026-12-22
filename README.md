@@ -193,6 +193,29 @@ Limits:
 
   The shell entry matches the file name in the command, so a script that writes the file without naming it is not caught.
 
+### OpenCode 2.x: reading a session's own saved tool output (`ownToolOutput`)
+
+When a tool result is too long to show, OpenCode 2.x keeps its start and end, saves the whole text to `<data dir>/opencode/tool-output/tool_<id>`, and puts that path in the result's metadata (`outputPath`). The folder is shared by all sessions and files stay there for 7 days. When the agent reads the file, the read asks `external_directory` for the folder, and `read` too where the rules ask for paths outside the project. Trusting the folder with `trustedPaths` would let any session read every other session's saved output without a review.
+
+With `ownToolOutput: true` and `mode: "may-allow"`, such a request is allowed in the evaluate hook without a model call when all of these hold:
+1. The action is `external_directory` or `read`, and its resources name only the folder (`<folder>/*`) or only the file.
+2. The call is a `read`, or a `grep` whose `path` is the file. Its `path` has no `..` part.
+3. The file is directly in the folder and has OpenCode's name form: `tool_`, 12 hex digits, 14 letters and digits.
+4. The same path is the `outputPath` of a completed, truncated tool result of this session or of a session above it (a subagent may read its parent's saved output). Paths are compared after resolving; on Windows, case and separators do not count.
+
+The decision is logged with `source: "own_tool_output"`, without the path. With `reviewPath: "auto"`, the published ask is answered `once`.
+
+Everything else is reviewed as usual: another session's file, a folder, a glob, a `grep` over the folder, a shell command, an edit or write, and a path in another form (`..`, a Windows short name such as `TOOL_2~1`). Only tool-result metadata counts, never text such as "full output saved to ...", which any command can print.
+
+Limits:
+- The folder is `$XDG_DATA_HOME/opencode/tool-output`, else `~/.local/share/opencode/tool-output`. If OpenCode keeps its data elsewhere, set `toolOutputDir`.
+- Only the messages since the session's last compaction count (the plugin reads at most the last 200 messages of each session). A file saved before that is reviewed.
+- Only tools that do not cut their own output get an `outputPath`: in OpenCode 2.6.4, `webfetch`, MCP tools and plugin tools. `read`, `grep`, `glob` and `shell` cut their own output and save nothing there. A failed tool's long error message is saved too, but its path is only in the text, so reading it is reviewed.
+- OpenCode 2.6.4's shell tool keeps its full output in `tool-output/<project id>/<id>.out` and names it in its structured output and text, not in the metadata. Those files are reviewed.
+- A plugin tool, or a plugin's `tool.execute.after` hook, can set `outputPath` to any file. Conditions 2 and 3 limit this to files in the folder with OpenCode's name form.
+- A forked session copies the original's messages, so it may read the original's saved outputs.
+- `escalate-only` and `shadow` never settle these requests, and a `required` request is never answered.
+
 ### OpenCode 2.x: one review for a turn's edits to one file (`batchEdits`)
 
 OpenCode 2.x creates all tool calls of an assistant message before it runs them, and an edit asks for permission while it holds that file's lock. So when the agent makes several edits to one file in one turn, the asks arrive one after another, and each one waits for its own review. With `batchEdits: "same-file"` (the default on the 2.x server), the first `edit` ask is reviewed together with the other `edit` and `write` calls of the same message that target the same file, have complete input, and have not run yet:
@@ -337,6 +360,8 @@ The plugin tuple accepts these options:
 | `reviewPath` | `"evaluate"` | OpenCode 2.x only: `"evaluate"`, `"reply"` or `"auto"`. Use `"reply"` or `"auto"` when a later evaluate hook (a distribution's "post" plugin) can turn the reviewer's allow back into ask. See [A later hook that overrides the verdict](#opencode-2x-a-later-hook-that-overrides-the-verdict-reviewpath). |
 | `trustedPaths` | unset (off) | OpenCode 2.x, `may-allow` only. `true` reads the `trusted-paths.json` files; a list of `{ "path": glob, "effect": "allow" \| "ask" }` is used first, then the files. An `external_directory` request whose every folder is inside an `allow` entry is allowed without a model call. See [Trusted folders](#opencode-2x-trusted-folders-trustedpaths). |
 | `batchEdits` | `"same-file"` | OpenCode 2.x server only. `"same-file"`: the first edit ask reviews the turn's other edits to the same file in the same model call, and their allow verdicts are held until their asks arrive. `false`: one review per ask. See [One review for a turn's edits to one file](#opencode-2x-one-review-for-a-turns-edits-to-one-file-batchedits). |
+| `ownToolOutput` | `false` | OpenCode 2.x evaluate hook, `may-allow` only. Allow a `read` (or a one-file `grep`) of a saved tool output that a completed tool result of this session or a session above it names in its metadata, without a model call. See [Reading a session's own saved tool output](#opencode-2x-reading-a-sessions-own-saved-tool-output-owntooloutput). |
+| `toolOutputDir` | OpenCode's | The saved-output folder for `ownToolOutput`. Defaults to `$XDG_DATA_HOME/opencode/tool-output`, else `~/.local/share/opencode/tool-output`. `~` is expanded. |
 | `readFiles` | `false` | OpenCode 2.x server only. List the files a shell command names (and an edit's target) in the review prompt; the reviewer may read one page of some before deciding. Secret-looking and owner-only files are never read. See [Reading the files a command names](#opencode-2x-reading-the-files-a-command-names-readfiles). |
 | `readFilesMax` | `8` | Files listed per request, from 1 to 32. |
 | `writeReview` | `false` | OpenCode 2.x only. Review writes and edits the rules allow, except files whose extension is in `writeReviewSkip`. See [Reviewing allowed writes](#opencode-2x-reviewing-allowed-writes-writereview). |

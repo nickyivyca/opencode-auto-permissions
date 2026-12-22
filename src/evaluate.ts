@@ -11,6 +11,7 @@ import { globalConfigDirectory } from "./instructions.ts"
 import { homedir } from "node:os"
 import { basename, extname, isAbsolute, resolve } from "node:path"
 import type { TrustedPaths } from "./trusted-paths.ts"
+import { ownToolOutputSettlement, type ToolOutputLookup } from "./own-tool-output.ts"
 
 export type PermissionEffect = "allow" | "ask" | "deny"
 
@@ -243,6 +244,7 @@ export function installEvaluateHook(
   location?: EvaluateLocation,
   onSettled?: (event: PermissionEvaluation, settled: PermissionEffect, decision?: Decision) => void,
   trusted?: TrustedPaths,
+  toolOutputs?: ToolOutputLookup,
 ): Promise<unknown> {
   return permission.hook("evaluate", async (event) => {
     if (event.agent === REVIEWER_AGENT_ID) return
@@ -289,7 +291,11 @@ export function installEvaluateHook(
       trusted,
       location?.project?.id,
     )
-    if (settlement) {
+    const own = settlement || outside > 0 || writes > 0
+      ? undefined
+      : await ownToolOutputSettlement(event, config, toolOutputs, location?.directory).catch(() => undefined)
+    if (settlement || own) {
+      const decision = settlement?.decision ?? own!
       const effect: PermissionEffect = config.shadow ? original : "allow"
       writeDiagnostic(config.diagnosticsPath, {
         timestamp: new Date().toISOString(),
@@ -304,13 +310,13 @@ export function installEvaluateHook(
         effectBefore: original,
         effectAfter: effect,
         shadow: config.shadow,
-        source: "trusted_path",
-        decision: settlement.decision.kind,
-        reasonCode: settlement.decision.reasonCode,
-        reason: settlement.decision.reason,
-        trustedPathMatches: settlement.matches,
+        source: settlement ? "trusted_path" : "own_tool_output",
+        decision: decision.kind,
+        reasonCode: decision.reasonCode,
+        reason: decision.reason,
+        ...(settlement ? { trustedPathMatches: settlement.matches } : {}),
       })
-      onSettled?.(event, effect, settlement.decision)
+      onSettled?.(event, effect, decision)
       if (!config.shadow) event.effect = "allow"
       return
     }

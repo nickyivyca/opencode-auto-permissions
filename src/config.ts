@@ -4,6 +4,7 @@ import { parseTrustedRule } from "./trusted-paths.ts"
 import { defaultDiagnosticsPath } from "./diagnostics.ts"
 import { defaultUsagePath } from "./usage.ts"
 import type { WindowsShell } from "./named-files.ts"
+import { defaultToolOutputDir } from "./own-tool-output.ts"
 
 const DEFAULT_TIMEOUT_MS = 30_000
 const MAX_TIMEOUT_MS = 900_000
@@ -87,6 +88,11 @@ export interface Config {
   // Windows only: how the shell tool's paths are read. "bash" (Git Bash): "/c/x" and "/tmp/x" are
   // MSYS paths. "powershell": native paths only. "auto": native first, then MSYS.
   windowsShell: WindowsShell
+  // 2.x evaluate hook, may-allow only. Settle a read of a saved tool output (an outputPath in a completed
+  // tool result of this session or a session above it) without a model call. Off by default.
+  ownToolOutput: boolean
+  // OpenCode's saved-output folder, `~` expanded. Default: $XDG_DATA_HOME/opencode/tool-output.
+  toolOutputDir: string
 }
 
 export function parseConfig(options: Readonly<Record<string, unknown>>): Config {
@@ -140,6 +146,10 @@ export function parseConfig(options: Readonly<Record<string, unknown>>): Config 
     agentFolders: parseFolderNames(options.agentFolders),
     secretPaths: parseStringList(options.secretPaths, "secretPaths").map((path) => expandRulePath(path)),
     windowsShell: parseWindowsShell(options.windowsShell),
+    ownToolOutput: parseBoolean(options.ownToolOutput, "ownToolOutput"),
+    toolOutputDir: options.toolOutputDir === undefined
+      ? defaultToolOutputDir()
+      : expandRulePath(parseOptionalPath(options.toolOutputDir, "toolOutputDir")!),
   }
 }
 

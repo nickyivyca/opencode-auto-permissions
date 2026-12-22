@@ -38,7 +38,7 @@ export interface DiagnosticRecord {
   // "trusted_path": an external_directory request inside the trusted folders, settled without a model call.
   // "write_skip": an allowed edit of skip-listed files inside the project (writeReview, reviewPath "auto").
   // "batch": a verdict held from a batch review (batchRequestID names that review's request).
-  source?: "policy" | "model" | "session" | "evaluate" | "trusted_path" | "write_skip" | "batch"
+  source?: "policy" | "model" | "session" | "evaluate" | "trusted_path" | "own_tool_output" | "write_skip" | "batch"
   decision?: Decision["kind"]
   approvalScope?: "once" | "session"
   reasonCode?: string

@@ -1,6 +1,7 @@
 import { describe, expect, test } from "bun:test"
 import { DEFAULT_WRITE_REVIEW_SKIP, parseConfig } from "../src/config.ts"
 import { join } from "node:path"
+import { defaultToolOutputDir } from "../src/own-tool-output.ts"
 
 describe("parseConfig", () => {
   test("parses an arbitrary provider/model reference", () => {
@@ -35,7 +36,18 @@ describe("parseConfig", () => {
       agentFolders: [],
       secretPaths: [],
       windowsShell: "auto",
+      ownToolOutput: false,
+      toolOutputDir: defaultToolOutputDir(),
     })
+  })
+
+  test("parses ownToolOutput and toolOutputDir, expanding ~", () => {
+    const parsed = parseConfig({ model: "a/b", ownToolOutput: true, toolOutputDir: "~/data/tool-output" })
+    expect(parsed.ownToolOutput).toBeTrue()
+    expect(parsed.toolOutputDir.startsWith("~")).toBeFalse()
+    expect(parsed.toolOutputDir.endsWith("/data/tool-output")).toBeTrue()
+    expect(() => parseConfig({ ownToolOutput: "yes" })).toThrow()
+    expect(() => parseConfig({ toolOutputDir: "" })).toThrow()
   })
 
   test("parses outsidePaths, expanding ~, and rejects malformed rules", () => {

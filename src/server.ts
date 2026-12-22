@@ -12,6 +12,7 @@ import type { PermissionRequest, RuntimeContext } from "./types.ts"
 import { globalConfigDirectory } from "./instructions.ts"
 import { createTrustedPaths, type TrustedPaths } from "./trusted-paths.ts"
 import { BATCH_CLEAR_EVENTS, createEditBatcher, type EditBatcher } from "./edit-batch.ts"
+import { toolOutputLookup } from "./own-tool-output.ts"
 
 const REVIEWER_DESCRIPTION = "Hidden, no-tool permission reviewer used by OpenCode Auto Permissions."
 const MAX_SESSION_CACHE = 256
@@ -168,6 +169,7 @@ async function installServerEvaluateReviewer(
     context.location,
     undefined,
     trusted,
+    config.ownToolOutput ? toolOutputLookup(runtime.context) : undefined,
   )
   return () => {
     void disposeRegistration(registration)
@@ -211,6 +213,7 @@ async function installServerReplyReviewer(
         context.location,
         (event, effect, decision) => settled.record(evaluationKey(event), effect, decision),
         trusted,
+        config.ownToolOutput ? toolOutputLookup(runtime.context) : undefined,
       )
       stopEvaluate = () => {
         void disposeRegistration(registration)

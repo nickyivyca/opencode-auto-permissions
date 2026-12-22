@@ -58,7 +58,7 @@ export interface HumanFallback {
   settled?: SettledLedger
 }
 
-export type DecisionSource = "policy" | "model" | "session" | "evaluate" | "trusted_path" | "write_skip" | "batch"
+export type DecisionSource = "policy" | "model" | "session" | "evaluate" | "trusted_path" | "own_tool_output" | "write_skip" | "batch"
 
 export interface DecisionOutcome {
   decision: Decision
