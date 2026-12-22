@@ -175,7 +175,7 @@ describe("secret withholding", () => {
         ["/service pat.txt", "may_hold_secrets"],
       ])
       const pages = await readOffered(files.map((file) => file.path), files)
-      expect(pages.map((page) => page.path.slice(dir.length))).toEqual(["/run.sh"])
+      expect(pages.map((page) => page.path.slice(dir.length).replaceAll("\\", "/"))).toEqual(["/run.sh"])
     } finally {
       await rm(dir, { recursive: true, force: true })
     }
