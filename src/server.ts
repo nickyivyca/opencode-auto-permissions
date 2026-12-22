@@ -12,7 +12,7 @@ import type { PermissionRequest, RuntimeContext } from "./types.ts"
 import { globalConfigDirectory } from "./instructions.ts"
 import { createTrustedPaths, type TrustedPaths } from "./trusted-paths.ts"
 import { BATCH_CLEAR_EVENTS, createEditBatcher, type EditBatcher } from "./edit-batch.ts"
-import { toolOutputLookup } from "./own-tool-output.ts"
+import { toolOutputLookup, type ToolAfterEvent, type ToolOutputLookup } from "./own-tool-output.ts"
 
 const REVIEWER_DESCRIPTION = "Hidden, no-tool permission reviewer used by OpenCode Auto Permissions."
 const MAX_SESSION_CACHE = 256
@@ -162,6 +162,7 @@ async function installServerEvaluateReviewer(
   const runtime = createServerRuntime(context, config.diagnosticsPath)
   const decider = createDecider(runtime.context, config, new OpenCodeClientAdapter(context), batch ? { batch } : {})
   writeDiagnostic(config.diagnosticsPath, { timestamp: new Date().toISOString(), event: "plugin_started" })
+  const outputs = await installOwnToolOutput(context, config, runtime.context)
   const registration = await installEvaluateHook(
     context.permission as PermissionHookDomain,
     decider,
@@ -169,13 +170,32 @@ async function installServerEvaluateReviewer(
     context.location,
     undefined,
     trusted,
-    config.ownToolOutput ? toolOutputLookup(runtime.context) : undefined,
+    outputs?.lookup,
   )
   return () => {
     void disposeRegistration(registration)
+    outputs?.dispose()
     decider.dispose()
     runtime.clear()
   }
+}
+
+/**
+ * ownToolOutput: the lookup the evaluate hook settles own saved outputs with, and a tool `execute.after` hook
+ * that records each completed shell call's output file. Undefined when the option is off.
+ */
+async function installOwnToolOutput(
+  context: any,
+  config: ReturnType<typeof parseConfig>,
+  runtime: RuntimeContext,
+): Promise<{ lookup: ToolOutputLookup; dispose(): void } | undefined> {
+  if (!config.ownToolOutput) return undefined
+  const projectID = typeof context.location?.project?.id === "string" ? context.location.project.id : undefined
+  const lookup = toolOutputLookup(runtime, { dataDir: config.opencodeDataDir, projectID })
+  const registration = typeof context.tool?.hook === "function"
+    ? await context.tool.hook("execute.after", (event: ToolAfterEvent) => lookup.record(event))
+    : undefined
+  return { lookup, dispose: () => void disposeRegistration(registration) }
 }
 
 /**
@@ -206,6 +226,7 @@ async function installServerReplyReviewer(
     if (settled) {
       const runtime = createServerRuntime(context, config.diagnosticsPath)
       const decider = createDecider(runtime.context, config, new OpenCodeClientAdapter(context), batch ? { batch } : {})
+      const outputs = await installOwnToolOutput(context, config, runtime.context)
       const registration = await installEvaluateHook(
         context.permission as PermissionHookDomain,
         decider,
@@ -213,10 +234,11 @@ async function installServerReplyReviewer(
         context.location,
         (event, effect, decision) => settled.record(evaluationKey(event), effect, decision),
         trusted,
-        config.ownToolOutput ? toolOutputLookup(runtime.context) : undefined,
+        outputs?.lookup,
       )
       stopEvaluate = () => {
         void disposeRegistration(registration)
+        outputs?.dispose()
         decider.dispose()
         runtime.clear()
         settled.clear()

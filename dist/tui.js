@@ -1104,11 +1104,27 @@ function writeUsage(path, record) {
 import { homedir as homedir6 } from "os";
 import { join as join4, posix as posix4, win32 as win323 } from "path";
 var TOOL_OUTPUT_NAME = /^tool_[0-9a-f]{12}[0-9A-Za-z]{14}$/;
+var SHELL_ID = /^sh_[0-9a-f]{12}[0-9A-Za-z]{14}$/;
+var PROJECT_FOLDER = /^[0-9A-Za-z_-]+$/;
 var FILE_TOOLS = new Set(["read", "grep"]);
 var ACTIONS = new Set(["external_directory", "read"]);
-function defaultToolOutputDir(env = process.env, home = homedir6()) {
+var MAX_RECORDED_SESSIONS = 500;
+var MAX_RECORDED_PER_SESSION = 200;
+function defaultOpencodeDataDir(env = process.env, home = homedir6()) {
   const data = env.XDG_DATA_HOME?.trim() || join4(home, ".local", "share");
-  return join4(data, "opencode", "tool-output");
+  return join4(data, "opencode");
+}
+function savedOutputFolder(target, dataDir, platform = process.platform) {
+  const paths = platform === "win32" ? win323 : posix4;
+  const folder = paths.dirname(target);
+  const name = paths.basename(target);
+  const data = paths.resolve(dataDir);
+  if (TOOL_OUTPUT_NAME.test(name) && samePath(folder, paths.join(data, "tool-output"), platform))
+    return folder;
+  if (name.endsWith(".out") && SHELL_ID.test(name.slice(0, -4)) && PROJECT_FOLDER.test(paths.basename(folder)) && samePath(paths.dirname(folder), paths.join(data, "shell"), platform)) {
+    return folder;
+  }
+  return;
 }
 async function ownToolOutputSettlement(event, config, lookup, cwd, platform = process.platform) {
   if (!config.ownToolOutput || !lookup || config.shadow || config.mode !== "may-allow")
@@ -1124,8 +1140,8 @@ async function ownToolOutputSettlement(event, config, lookup, cwd, platform = pr
   const target = targetPath(call.input.path, cwd, platform);
   if (!target)
     return;
-  const folder = paths.resolve(config.toolOutputDir);
-  if (!samePath(paths.dirname(target), folder, platform) || !TOOL_OUTPUT_NAME.test(paths.basename(target)))
+  const folder = savedOutputFolder(target, config.opencodeDataDir, platform);
+  if (!folder)
     return;
   const resourcesMatch = event.resources.every((resource) => event.action === "read" ? samePath(resource, target, platform) : /[\\/]\*$/.test(resource) && samePath(resource.slice(0, -2), folder, platform));
   if (!resourcesMatch)
@@ -1154,31 +1170,41 @@ function samePath(left, right, platform = process.platform) {
     return win323.resolve(left).toLowerCase() === win323.resolve(right).toLowerCase();
   return posix4.resolve(left) === posix4.resolve(right);
 }
-function savedOutputPaths(messages) {
+function savedOutputPaths(messages, shellFolder, platform = process.platform) {
+  const paths = platform === "win32" ? win323 : posix4;
   return messages.flatMap((message) => {
     if (!isRecord3(message))
       return [];
-    const parts = message.type === "assistant" && Array.isArray(message.content) ? message.content : isRecord3(message.info) && message.info.role === "assistant" && Array.isArray(message.parts) ? message.parts : [];
-    return parts.flatMap((part) => {
+    return messageParts(message).flatMap((part) => {
       if (!isRecord3(part) || part.type !== "tool" || !isRecord3(part.state) || part.state.status !== "completed")
         return [];
       const metadata = part.state.metadata;
-      return isRecord3(metadata) && metadata.truncated === true && typeof metadata.outputPath === "string" ? [metadata.outputPath] : [];
+      if (!isRecord3(metadata))
+        return [];
+      const found = [];
+      if (metadata.truncated === true && typeof metadata.outputPath === "string")
+        found.push(metadata.outputPath);
+      if (shellFolder && toolName(part) === "shell" && typeof metadata.shellID === "string" && SHELL_ID.test(metadata.shellID)) {
+        found.push(paths.join(shellFolder, `${metadata.shellID}.out`));
+      }
+      return found;
     });
   });
 }
 function findToolCall(message, callID) {
   if (!isRecord3(message))
     return;
-  const parts = message.type === "assistant" && Array.isArray(message.content) ? message.content : isRecord3(message.info) && message.info.role === "assistant" && Array.isArray(message.parts) ? message.parts : [];
-  const part = parts.find((item) => isRecord3(item) && item.type === "tool" && (item.id === callID || item.callID === callID));
+  const part = messageParts(message).find((item) => isRecord3(item) && item.type === "tool" && (item.id === callID || item.callID === callID));
   if (!isRecord3(part) || !isRecord3(part.state))
     return;
-  const name = typeof part.name === "string" ? part.name : typeof part.tool === "string" ? part.tool : undefined;
+  const name = toolName(part);
   return name ? { name, input: part.state.input } : undefined;
 }
-function toolOutputLookup(runtime) {
+function toolOutputLookup(runtime, options, platform = process.platform) {
   const data = runtime.data;
+  const paths = platform === "win32" ? win323 : posix4;
+  const shellFolder = options.projectID && PROJECT_FOLDER.test(options.projectID) ? paths.join(options.dataDir, "shell", options.projectID) : undefined;
+  const recorded = new Map;
   return {
     async call(sessionID, messageID, callID) {
       await data.session.message.sync(sessionID);
@@ -1192,9 +1218,35 @@ function toolOutputLookup(runtime) {
         current = data.session.get(current)?.parentID;
       }
       await Promise.all(chain.map((id) => data.session.message.sync(id)));
-      return chain.flatMap((id) => savedOutputPaths(data.session.message.list(id)));
+      return chain.flatMap((id) => [
+        ...savedOutputPaths(data.session.message.list(id), shellFolder, platform),
+        ...recorded.get(id) ?? []
+      ]);
+    },
+    record(event) {
+      if (event.tool !== "shell" || event.status !== "completed" || typeof event.sessionID !== "string")
+        return;
+      const output = isRecord3(event.result) && isRecord3(event.result.output) ? event.result.output : undefined;
+      const path = output?.fullOutputPath;
+      if (typeof path !== "string" || !paths.isAbsolute(path))
+        return;
+      const list = recorded.get(event.sessionID) ?? [];
+      recorded.delete(event.sessionID);
+      recorded.set(event.sessionID, [...list, path].slice(-MAX_RECORDED_PER_SESSION));
+      if (recorded.size > MAX_RECORDED_SESSIONS)
+        recorded.delete(recorded.keys().next().value);
     }
   };
+}
+function messageParts(message) {
+  if (message.type === "assistant" && Array.isArray(message.content))
+    return message.content;
+  if (isRecord3(message.info) && message.info.role === "assistant" && Array.isArray(message.parts))
+    return message.parts;
+  return [];
+}
+function toolName(part) {
+  return typeof part.name === "string" ? part.name : typeof part.tool === "string" ? part.tool : undefined;
 }
 function isRecord3(value) {
   return typeof value === "object" && value !== null && !Array.isArray(value);
@@ -1258,7 +1310,7 @@ function parseConfig(options) {
     secretPaths: parseStringList(options.secretPaths, "secretPaths").map((path) => expandRulePath(path)),
     windowsShell: parseWindowsShell(options.windowsShell),
     ownToolOutput: parseBoolean(options.ownToolOutput, "ownToolOutput"),
-    toolOutputDir: options.toolOutputDir === undefined ? defaultToolOutputDir() : expandRulePath(parseOptionalPath(options.toolOutputDir, "toolOutputDir"))
+    opencodeDataDir: options.opencodeDataDir === undefined ? defaultOpencodeDataDir() : expandRulePath(parseOptionalPath(options.opencodeDataDir, "opencodeDataDir"))
   };
 }
 function parseFolderNames(value) {

@@ -1,7 +1,7 @@
 import { describe, expect, test } from "bun:test"
 import { DEFAULT_WRITE_REVIEW_SKIP, parseConfig } from "../src/config.ts"
 import { join } from "node:path"
-import { defaultToolOutputDir } from "../src/own-tool-output.ts"
+import { defaultOpencodeDataDir } from "../src/own-tool-output.ts"
 
 describe("parseConfig", () => {
   test("parses an arbitrary provider/model reference", () => {
@@ -37,17 +37,17 @@ describe("parseConfig", () => {
       secretPaths: [],
       windowsShell: "auto",
       ownToolOutput: false,
-      toolOutputDir: defaultToolOutputDir(),
+      opencodeDataDir: defaultOpencodeDataDir(),
     })
   })
 
-  test("parses ownToolOutput and toolOutputDir, expanding ~", () => {
-    const parsed = parseConfig({ model: "a/b", ownToolOutput: true, toolOutputDir: "~/data/tool-output" })
+  test("parses ownToolOutput and opencodeDataDir, expanding ~", () => {
+    const parsed = parseConfig({ model: "a/b", ownToolOutput: true, opencodeDataDir: "~/data/opencode" })
     expect(parsed.ownToolOutput).toBeTrue()
-    expect(parsed.toolOutputDir.startsWith("~")).toBeFalse()
-    expect(parsed.toolOutputDir.endsWith("/data/tool-output")).toBeTrue()
+    expect(parsed.opencodeDataDir.startsWith("~")).toBeFalse()
+    expect(parsed.opencodeDataDir.endsWith("/data/opencode")).toBeTrue()
     expect(() => parseConfig({ ownToolOutput: "yes" })).toThrow()
-    expect(() => parseConfig({ toolOutputDir: "" })).toThrow()
+    expect(() => parseConfig({ opencodeDataDir: "" })).toThrow()
   })
 
   test("parses outsidePaths, expanding ~, and rejects malformed rules", () => {

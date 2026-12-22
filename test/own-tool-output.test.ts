@@ -13,13 +13,19 @@ import {
 import type { Decider } from "../src/reviewer.ts"
 import type { RuntimeContext } from "../src/types.ts"
 
-const DIR = "/home/dev/.local/share/opencode/tool-output"
+const DATA = "/home/dev/.local/share/opencode"
+const DIR = `${DATA}/tool-output`
+const PROJECT = "a1b2c3d4e5f60718293a4b5c6d7e8f9012345678"
+const SHELL = `${DATA}/shell/${PROJECT}`
+const SH_ID = "sh_290338e310017iD4pPTe75hFZG"
+const SH_OWN = `${SHELL}/${SH_ID}.out`
+const SH_OTHER = `${SHELL}/sh_2903c5aa4001A0Sj2w2KGN1t33.out`
 const OWN = `${DIR}/tool_29715d728001D8YrZ1GMIsPmgj`
 const OTHER = `${DIR}/tool_2976d790c0011EKDjvOqG5fgsc`
 const CWD = "/home/dev/project"
 
 const config = (options: Record<string, unknown> = {}) =>
-  parseConfig({ model: "a/b", mode: "may-allow", ownToolOutput: true, toolOutputDir: DIR, ...options })
+  parseConfig({ model: "a/b", mode: "may-allow", ownToolOutput: true, opencodeDataDir: DATA, ...options })
 
 /** A 2.x assistant message with one tool call. */
 function toolMessage(id: string, callID: string, name: string, state: Record<string, unknown>) {
@@ -140,9 +146,12 @@ describe("ownToolOutputSettlement", () => {
 
   test("a relative path resolves against the session folder; ~/ is the home folder", async () => {
     const decision = await ownToolOutputSettlement(
-      event({ resources: ["/home/dev/project/out/*"] }),
-      config({ toolOutputDir: "/home/dev/project/out" }),
-      lookup({ name: "read", input: { path: "out/tool_29715d728001D8YrZ1GMIsPmgj" } }, ["/home/dev/project/out/tool_29715d728001D8YrZ1GMIsPmgj"]),
+      event({ resources: ["/home/dev/project/data/tool-output/*"] }),
+      config({ opencodeDataDir: "/home/dev/project/data" }),
+      lookup(
+        { name: "read", input: { path: "data/tool-output/tool_29715d728001D8YrZ1GMIsPmgj" } },
+        ["/home/dev/project/data/tool-output/tool_29715d728001D8YrZ1GMIsPmgj"],
+      ),
       CWD,
       "linux",
     )
@@ -154,9 +163,10 @@ describe("ownToolOutputSettlement", () => {
 })
 
 describe("ownToolOutputSettlement on Windows", () => {
-  const WDIR = "C:\\Users\\dev\\.local\\share\\opencode\\tool-output"
+  const WDATA = "C:\\Users\\dev\\.local\\share\\opencode"
+  const WDIR = `${WDATA}\\tool-output`
   const WOWN = `${WDIR}\\tool_29715d728001D8YrZ1GMIsPmgj`
-  const wconfig = () => config({ toolOutputDir: WDIR })
+  const wconfig = () => config({ opencodeDataDir: WDATA })
 
   test("drive-letter case and separators do not matter", async () => {
     const saved = [WOWN]
@@ -259,12 +269,12 @@ describe("toolOutputLookup", () => {
   }
 
   test("finds the request's tool call", async () => {
-    const found = await toolOutputLookup(familyRuntime(messages)).call("ses_child", "msg_2", "call_read")
+    const found = await toolOutputLookup(familyRuntime(messages), { dataDir: DATA, projectID: PROJECT }, "linux").call("ses_child", "msg_2", "call_read")
     expect(found).toEqual({ name: "read", input: { path: OWN } })
   })
 
   test("collects the saved outputs of the session and every session above it, not of others", async () => {
-    const saved = await toolOutputLookup(familyRuntime(messages)).savedOutputs("ses_child")
+    const saved = await toolOutputLookup(familyRuntime(messages), { dataDir: DATA, projectID: PROJECT }, "linux").savedOutputs("ses_child")
     expect(saved.sort()).toEqual([OWN, `${DIR}/tool_29771fc63001tQv01cdwl20KyK`].sort())
     expect(saved).not.toContain(OTHER)
   })
@@ -328,5 +338,76 @@ describe("installEvaluateHook with ownToolOutput", () => {
     await installEvaluateHook(app.permission, app.decider, config(), { directory: CWD }, undefined, undefined, broken)
     expect((await app.run(event())).effect).toBe("ask")
     expect(app.reviews()).toBe(1)
+  })
+})
+
+describe("shell saved outputs", () => {
+  const shellEvent = (overrides: Partial<PermissionEvaluation> = {}) => event({ resources: [`${SHELL}/*`], ...overrides })
+  const read = (path: string) => ({ name: "read", input: { path } })
+
+  test("a shell output file of this session is settled, by external_directory and by read", async () => {
+    expect((await ownToolOutputSettlement(shellEvent(), config(), lookup(read(SH_OWN), [SH_OWN]), CWD, "linux"))?.kind).toBe("allow")
+    expect(
+      (await ownToolOutputSettlement(event({ action: "read", resources: [SH_OWN] }), config(), lookup(read(SH_OWN), [SH_OWN]), CWD, "linux"))?.kind,
+    ).toBe("allow")
+  })
+
+  test("another command's file, the project folder, or a wrong place or name form is reviewed", async () => {
+    expect(await ownToolOutputSettlement(shellEvent(), config(), lookup(read(SH_OTHER), [SH_OWN]), CWD, "linux")).toBeUndefined()
+    const cases: Array<[string, string[]]> = [
+      [SHELL, [`${DATA}/shell/*`]],
+      [`${DIR}/${SH_ID}.out`, [`${DIR}/*`]],
+      [`${SHELL}/tool_29715d728001D8YrZ1GMIsPmgj`, [`${SHELL}/*`]],
+      [`${DATA}/shell/${SH_ID}.out`, [`${DATA}/shell/*`]],
+      [`${SHELL}/sub/${SH_ID}.out`, [`${SHELL}/sub/*`]],
+      [`${SHELL}/${SH_ID}`, [`${SHELL}/*`]],
+      [`${SHELL}/${SH_ID}.txt`, [`${SHELL}/*`]],
+      [`${SHELL}/notes.out`, [`${SHELL}/*`]],
+    ]
+    for (const [path, resources] of cases) {
+      expect(await ownToolOutputSettlement(shellEvent({ resources }), config(), lookup(read(path), [SH_OWN, path]), CWD, "linux")).toBeUndefined()
+    }
+  })
+
+  test("a stored background result's shellID names its file in the session's project folder", () => {
+    const background = toolMessage("m1", "c1", "shell", {
+      status: "completed",
+      metadata: { status: "running", truncated: false, shellID: SH_ID, pid: 42 },
+    })
+    const notShell = toolMessage("m2", "c2", "plugin_tool", { status: "completed", metadata: { shellID: "sh_2903c5aa4001A0Sj2w2KGN1t33" } })
+    const badID = toolMessage("m3", "c3", "shell", { status: "completed", metadata: { shellID: "../../etc/passwd" } })
+    expect(savedOutputPaths([background, notShell, badID], SHELL, "linux")).toEqual([SH_OWN])
+    expect(savedOutputPaths([background], undefined, "linux")).toEqual([])
+  })
+
+  test("record keeps a completed shell call's fullOutputPath for its session only", async () => {
+    const runtime = familyRuntime({})
+    const outputs = toolOutputLookup(runtime, { dataDir: DATA, projectID: PROJECT }, "linux")
+    outputs.record({ tool: "shell", sessionID: "ses_parent", status: "completed", result: { output: { fullOutputPath: SH_OWN, exitCode: 0 } } })
+    outputs.record({ tool: "shell", sessionID: "ses_other", status: "completed", result: { output: { fullOutputPath: SH_OTHER } } })
+    outputs.record({ tool: "shell", sessionID: "ses_child", status: "error", result: { output: { fullOutputPath: `${SHELL}/sh_2903c5aa4001AAAAAAAAAAAAAA.out` } } })
+    outputs.record({ tool: "plugin_tool", sessionID: "ses_child", status: "completed", result: { output: { fullOutputPath: `${SHELL}/sh_2903c5aa4001BBBBBBBBBBBBBB.out` } } })
+    outputs.record({ tool: "shell", sessionID: "ses_child", status: "completed", result: { output: { fullOutputPath: "relative/x.out" } } })
+    expect(await outputs.savedOutputs("ses_child")).toEqual([SH_OWN])
+    expect(await outputs.savedOutputs("ses_other")).toEqual([SH_OTHER])
+  })
+
+  test("without a project ID, a stored shellID names nothing", async () => {
+    const messages = { ses_child: [toolMessage("m1", "c1", "shell", { status: "completed", metadata: { shellID: SH_ID } })] }
+    expect(await toolOutputLookup(familyRuntime(messages), { dataDir: DATA }, "linux").savedOutputs("ses_child")).toEqual([])
+    expect(await toolOutputLookup(familyRuntime(messages), { dataDir: DATA, projectID: "../x" }, "linux").savedOutputs("ses_child")).toEqual([])
+  })
+
+  test("Windows: a shell output in another case and with forward slashes is settled", async () => {
+    const WDATA = "C:\\Users\\dev\\.local\\share\\opencode"
+    const file = `${WDATA}\\shell\\${PROJECT}\\${SH_ID}.out`
+    const decision = await ownToolOutputSettlement(
+      event({ resources: [`c:/users/dev/.local/share/opencode/shell/${PROJECT}/*`] }),
+      config({ opencodeDataDir: WDATA }),
+      lookup(read(`c:/users/dev/.local/share/opencode/shell/${PROJECT}/${SH_ID}.out`), [file]),
+      "C:\\Users\\dev\\project",
+      "win32",
+    )
+    expect(decision?.kind).toBe("allow")
   })
 })

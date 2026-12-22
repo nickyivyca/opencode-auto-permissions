@@ -5,26 +5,35 @@ import type { Config } from "./config.ts"
 import type { Decision, RuntimeContext } from "./types.ts"
 
 /**
- * ownToolOutput: OpenCode 2.x saves a tool result too long to show to `<data dir>/tool-output/tool_<id>` and
- * puts the path in the result's metadata (`outputPath`). The agent then reads that file, which asks
- * `external_directory` (and `read`, where the rules ask for paths outside the project). Such a request is
- * settled without a model call when the file is a saved output of this session or of a session above it.
+ * ownToolOutput: OpenCode 2.x saves output too long to show, and the agent then reads the file, which asks
+ * `external_directory` (and `read`, where the rules ask for paths outside the project). Two folders:
+ * - `<data dir>/tool-output/tool_<id>`: a tool result cut by OpenCode, named in its metadata (`outputPath`).
+ * - `<data dir>/shell/<project id>/sh_<id>.out`: a shell command's output, named in the shell tool's structured
+ *   output (`fullOutputPath`) and, for a command moved to the background, by `shellID` in its metadata.
+ * Such a request is settled without a model call when the file is a saved output of this session or of a
+ * session above it. Anything unclear goes to review.
  */
 
 /** The name OpenCode gives a saved output: "tool_", 12 hex digits of time and counter, 14 random base-62 characters. */
 export const TOOL_OUTPUT_NAME = /^tool_[0-9a-f]{12}[0-9A-Za-z]{14}$/
+/** A shell command's ID, of the same form; its output file is `<id>.out`. */
+export const SHELL_ID = /^sh_[0-9a-f]{12}[0-9A-Za-z]{14}$/
+/** A project folder name under the shell folder: one plain name. */
+const PROJECT_FOLDER = /^[0-9A-Za-z_-]+$/
 
 /** The tools whose call names one file in its `path` input. */
 const FILE_TOOLS = new Set(["read", "grep"])
 const ACTIONS = new Set(["external_directory", "read"])
+const MAX_RECORDED_SESSIONS = 500
+const MAX_RECORDED_PER_SESSION = 200
 
-/** OpenCode's own folder: `$XDG_DATA_HOME/opencode/tool-output`, else `~/.local/share/opencode/tool-output`. */
-export function defaultToolOutputDir(
+/** OpenCode's data folder: `$XDG_DATA_HOME/opencode`, else `~/.local/share/opencode`. */
+export function defaultOpencodeDataDir(
   env: Readonly<Record<string, string | undefined>> = process.env,
   home = homedir(),
 ): string {
   const data = env.XDG_DATA_HOME?.trim() || join(home, ".local", "share")
-  return join(data, "opencode", "tool-output")
+  return join(data, "opencode")
 }
 
 /** What the settlement needs from the server: the request's tool call, and the session family's saved outputs. */
@@ -43,13 +52,33 @@ export interface OwnToolOutputEvent {
   readonly effect: "allow" | "ask" | "deny"
 }
 
-export type OwnToolOutputConfig = Pick<Config, "ownToolOutput" | "toolOutputDir" | "mode" | "shadow">
+export type OwnToolOutputConfig = Pick<Config, "ownToolOutput" | "opencodeDataDir" | "mode" | "shadow">
+
+/**
+ * The folder a saved-output file must be directly in, when `target` has the place and name form of one; else
+ * undefined. A tool output is directly in `<data>/tool-output`; a shell output is in `<data>/shell/<project>`.
+ */
+export function savedOutputFolder(target: string, dataDir: string, platform: NodeJS.Platform = process.platform): string | undefined {
+  const paths = platform === "win32" ? win32 : posix
+  const folder = paths.dirname(target)
+  const name = paths.basename(target)
+  const data = paths.resolve(dataDir)
+  if (TOOL_OUTPUT_NAME.test(name) && samePath(folder, paths.join(data, "tool-output"), platform)) return folder
+  if (
+    name.endsWith(".out") &&
+    SHELL_ID.test(name.slice(0, -4)) &&
+    PROJECT_FOLDER.test(paths.basename(folder)) &&
+    samePath(paths.dirname(folder), paths.join(data, "shell"), platform)
+  ) {
+    return folder
+  }
+  return undefined
+}
 
 /**
  * The decision for a request that reads one of the session family's own saved outputs; undefined means a
  * normal review. Never in escalate-only or shadow mode, never for a `required` request or the reviewer agent,
- * never for an edit, a folder, a glob, or a file that no completed tool result of this session or a session
- * above it names in its metadata.
+ * never for an edit, a folder, a glob, or a file that this session or a session above it did not save.
  */
 export async function ownToolOutputSettlement(
   event: OwnToolOutputEvent,
@@ -66,8 +95,8 @@ export async function ownToolOutputSettlement(
   const paths = platform === "win32" ? win32 : posix
   const target = targetPath(call.input.path, cwd, platform)
   if (!target) return undefined
-  const folder = paths.resolve(config.toolOutputDir)
-  if (!samePath(paths.dirname(target), folder, platform) || !TOOL_OUTPUT_NAME.test(paths.basename(target))) return undefined
+  const folder = savedOutputFolder(target, config.opencodeDataDir, platform)
+  if (!folder) return undefined
   const resourcesMatch = event.resources.every((resource) =>
     event.action === "read"
       ? samePath(resource, target, platform)
@@ -103,23 +132,24 @@ export function samePath(left: string, right: string, platform: NodeJS.Platform 
 }
 
 /**
- * The `outputPath` of every completed, truncated tool result in these messages. Only tool-result metadata
- * counts, never text such as "full output saved to ...", which any command can print.
+ * The saved outputs that completed tool results in these messages name in their metadata: every truncated
+ * result's `outputPath`, and, with `shellFolder` (`<data>/shell/<project>`), `<shellFolder>/<shellID>.out` for a
+ * shell result's `shellID`. Never text such as "full output saved to ...", which any command can print.
  */
-export function savedOutputPaths(messages: ReadonlyArray<unknown>): string[] {
+export function savedOutputPaths(messages: ReadonlyArray<unknown>, shellFolder?: string, platform: NodeJS.Platform = process.platform): string[] {
+  const paths = platform === "win32" ? win32 : posix
   return messages.flatMap((message) => {
     if (!isRecord(message)) return []
-    const parts = message.type === "assistant" && Array.isArray(message.content)
-      ? message.content
-      : isRecord(message.info) && message.info.role === "assistant" && Array.isArray(message.parts)
-        ? message.parts
-        : []
-    return parts.flatMap((part: unknown) => {
+    return messageParts(message).flatMap((part: unknown) => {
       if (!isRecord(part) || part.type !== "tool" || !isRecord(part.state) || part.state.status !== "completed") return []
       const metadata = part.state.metadata
-      return isRecord(metadata) && metadata.truncated === true && typeof metadata.outputPath === "string"
-        ? [metadata.outputPath]
-        : []
+      if (!isRecord(metadata)) return []
+      const found: string[] = []
+      if (metadata.truncated === true && typeof metadata.outputPath === "string") found.push(metadata.outputPath)
+      if (shellFolder && toolName(part) === "shell" && typeof metadata.shellID === "string" && SHELL_ID.test(metadata.shellID)) {
+        found.push(paths.join(shellFolder, `${metadata.shellID}.out`))
+      }
+      return found
     })
   })
 }
@@ -127,25 +157,39 @@ export function savedOutputPaths(messages: ReadonlyArray<unknown>): string[] {
 /** The tool call `callID` of one message: its tool name and input. */
 export function findToolCall(message: unknown, callID: string): { name: string; input: unknown } | undefined {
   if (!isRecord(message)) return undefined
-  const parts = message.type === "assistant" && Array.isArray(message.content)
-    ? message.content
-    : isRecord(message.info) && message.info.role === "assistant" && Array.isArray(message.parts)
-      ? message.parts
-      : []
-  const part = parts.find(
+  const part = messageParts(message).find(
     (item: unknown) => isRecord(item) && item.type === "tool" && (item.id === callID || item.callID === callID),
   )
   if (!isRecord(part) || !isRecord(part.state)) return undefined
-  const name = typeof part.name === "string" ? part.name : typeof part.tool === "string" ? part.tool : undefined
+  const name = toolName(part)
   return name ? { name, input: part.state.input } : undefined
 }
 
+/** The part of a `tool.execute.after` event the recorder reads. */
+export interface ToolAfterEvent {
+  readonly tool?: unknown
+  readonly sessionID?: unknown
+  readonly status?: unknown
+  readonly result?: unknown
+}
+
 /**
- * ownToolOutput: the request's tool call, and the saved outputs named by the tool results of the
- * session and every session above it (fetched fresh, so a result that just finished counts).
+ * ownToolOutput: the request's tool call, and the saved outputs of the session and every session above it.
+ * Stored results are fetched fresh, so a result that just finished counts. `record` takes the shell tool's
+ * `fullOutputPath` from its structured output as each call completes; those are kept in memory only, so after a
+ * restart a foreground command's file is reviewed (a background command's is still found by its `shellID`).
  */
-export function toolOutputLookup(runtime: Pick<RuntimeContext, "data">): ToolOutputLookup {
+export function toolOutputLookup(
+  runtime: Pick<RuntimeContext, "data">,
+  options: { dataDir: string; projectID?: string | undefined },
+  platform: NodeJS.Platform = process.platform,
+): ToolOutputLookup & { record(event: ToolAfterEvent): void } {
   const data = runtime.data
+  const paths = platform === "win32" ? win32 : posix
+  const shellFolder = options.projectID && PROJECT_FOLDER.test(options.projectID)
+    ? paths.join(options.dataDir, "shell", options.projectID)
+    : undefined
+  const recorded = new Map<string, string[]>()
   return {
     async call(sessionID, messageID, callID) {
       await data.session.message.sync(sessionID)
@@ -159,9 +203,32 @@ export function toolOutputLookup(runtime: Pick<RuntimeContext, "data">): ToolOut
         current = data.session.get(current)?.parentID
       }
       await Promise.all(chain.map((id) => data.session.message.sync(id)))
-      return chain.flatMap((id) => savedOutputPaths(data.session.message.list(id)))
+      return chain.flatMap((id) => [
+        ...savedOutputPaths(data.session.message.list(id), shellFolder, platform),
+        ...(recorded.get(id) ?? []),
+      ])
+    },
+    record(event) {
+      if (event.tool !== "shell" || event.status !== "completed" || typeof event.sessionID !== "string") return
+      const output = isRecord(event.result) && isRecord(event.result.output) ? event.result.output : undefined
+      const path = output?.fullOutputPath
+      if (typeof path !== "string" || !paths.isAbsolute(path)) return
+      const list = recorded.get(event.sessionID) ?? []
+      recorded.delete(event.sessionID)
+      recorded.set(event.sessionID, [...list, path].slice(-MAX_RECORDED_PER_SESSION))
+      if (recorded.size > MAX_RECORDED_SESSIONS) recorded.delete(recorded.keys().next().value!)
     },
   }
+}
+
+function messageParts(message: Record<string, any>): unknown[] {
+  if (message.type === "assistant" && Array.isArray(message.content)) return message.content
+  if (isRecord(message.info) && message.info.role === "assistant" && Array.isArray(message.parts)) return message.parts
+  return []
+}
+
+function toolName(part: Record<string, any>): string | undefined {
+  return typeof part.name === "string" ? part.name : typeof part.tool === "string" ? part.tool : undefined
 }
 
 function isRecord(value: unknown): value is Record<string, any> {
