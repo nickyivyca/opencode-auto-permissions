@@ -204,6 +204,28 @@ describe("installEvaluateHook", () => {
       expect(calls).toBe(0)
     })
 
+    test("on Windows, Git Bash device files, /tmp and project paths keep an allowed command unreviewed", async () => {
+      const platform = Object.getOwnPropertyDescriptor(process, "platform")!
+      Object.defineProperty(process, "platform", { value: "win32" })
+      try {
+        let calls = 0
+        const app = hookHarness(async () => {
+          calls++
+          return { decision: decisions.deny, source: "model", input: {} as any }
+        })
+        const winLocation = { directory: "C:\\repo", project: { directory: "C:\\repo" } }
+        await installEvaluateHook(app.permission, app.decider, parseConfig({ ...options, mode: "may-allow" }), winLocation)
+        for (const command of ["make 2>/dev/null", "cp /tmp/a /tmp/b", "ls /c/repo/sub 2>/dev/null", "Get-Content C:\\repo\\a.txt 2>$null"]) {
+          expect((await app.run(evaluation({ effect: "allow", resources: [command] }))).effect).toBe("allow")
+        }
+        expect(calls).toBe(0)
+        expect((await app.run(evaluation({ effect: "allow", resources: ["Get-Content C:\\Windows\\win.ini"] }))).effect).toBe("deny")
+        expect(calls).toBe(1)
+      } finally {
+        Object.defineProperty(process, "platform", platform)
+      }
+    })
+
     test("an outside path escalates an allowed command to review; may-allow can approve it", async () => {
       const app = hookHarness(async () => ({ decision: decisions.allow, source: "model", input: {} as any }))
       await installEvaluateHook(app.permission, app.decider, parseConfig({ ...options, mode: "may-allow" }), location)

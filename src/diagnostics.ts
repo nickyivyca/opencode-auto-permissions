@@ -98,6 +98,11 @@ export function defaultDiagnosticsPath(): string {
   return join(stateRoot, "opencode", "auto-permissions", "decisions.jsonl")
 }
 
+/** Resolves when every queued debug-log write has landed. For tests that read the log back. */
+export async function flushDiagnostics(): Promise<void> {
+  while (queues.size > 0) await Promise.all([...queues.values()])
+}
+
 export function writeDiagnostic(path: string | undefined, record: DiagnosticRecord): void {
   if (!path) return
   const previous = queues.get(path) ?? Promise.resolve()

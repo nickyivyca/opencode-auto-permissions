@@ -148,7 +148,7 @@ export async function trustedPathSettlement(
  */
 export function outsidePathCount(
   event: PermissionEvaluation,
-  config: Pick<Config, "outsidePaths">,
+  config: Pick<Config, "outsidePaths"> & Partial<Pick<Config, "windowsShell">>,
   location: EvaluateLocation | undefined,
 ): number {
   if (!config.outsidePaths || event.effect !== "allow") return 0
@@ -157,7 +157,7 @@ export function outsidePathCount(
   if (!cwd) return 0
   const roots = [cwd, ...(location?.project?.directory ? [location.project.directory] : [])]
   return event.resources.reduce(
-    (count, command) => count + outsidePaths(command, { roots, rules: config.outsidePaths! }, cwd).length,
+    (count, command) => count + outsidePaths(command, { roots, rules: config.outsidePaths!, ...(config.windowsShell ? { windowsShell: config.windowsShell } : {}) }, cwd).length,
     0,
   )
 }

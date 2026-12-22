@@ -2,6 +2,7 @@ import { afterEach, describe, expect, test } from "bun:test"
 import { mkdtemp, readFile, rm } from "node:fs/promises"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
+import { flushDiagnostics } from "../src/diagnostics.ts"
 import server from "../src/server.ts"
 import { callHash, canonicalJson, createEditBatcher, normaliseFilePath } from "../src/edit-batch.ts"
 import { parseBatchDecisions } from "../src/verdict.ts"
@@ -50,6 +51,7 @@ async function debugPath() {
 
 async function records(path: string): Promise<Array<Record<string, any>>> {
   await settle(50)
+  await flushDiagnostics()
   const text = await readFile(path, "utf8").catch(() => "")
   return text.split("\n").filter(Boolean).map((line) => JSON.parse(line))
 }

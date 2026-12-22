@@ -1,7 +1,7 @@
 import { afterEach, beforeEach, describe, expect, test } from "bun:test"
 import { mkdir, mkdtemp, realpath, rm, writeFile } from "node:fs/promises"
 import { tmpdir } from "node:os"
-import { join } from "node:path"
+import { join, resolve } from "node:path"
 import {
   discoverInstructionPaths,
   discoverInstructionPathsV2,
@@ -178,7 +178,7 @@ describe("discoverInstructionPathsV2", () => {
 describe("explicitInstructionPaths", () => {
   test("expands ~/ and resolves relative paths from the session directory", () => {
     expect(explicitInstructionPaths(["~/rules.md", ".rules/REVIEW.md", "/etc/rules.md"], "/repo", { env, homedir: home }))
-      .toEqual([join(home, "rules.md"), "/repo/.rules/REVIEW.md", "/etc/rules.md"])
+      .toEqual([join(home, "rules.md"), resolve("/repo", ".rules/REVIEW.md"), resolve("/etc/rules.md")])
     expect(explicitInstructionPaths(["REVIEW.md"], undefined, { env, homedir: home })).toEqual([])
   })
 })

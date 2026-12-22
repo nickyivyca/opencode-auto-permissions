@@ -9,6 +9,8 @@ const scope = {
     { path: "/tmp/claude-*", effect: "ask" as const },
   ],
   home,
+  // These cases use POSIX paths; the Windows cases below pass "win32".
+  platform: "linux" as const,
 }
 const cwd = "/home/u/proj"
 const outside = (command: string) => outsidePaths(command, scope, cwd)
@@ -70,6 +72,60 @@ describe("outsidePaths", () => {
 
   test("device files never escalate", () => {
     expect(outside("make 2>/dev/null >/dev/stderr </dev/fd/3")).toEqual([])
+  })
+})
+
+describe("outsidePaths on Windows", () => {
+  const winScope = (windowsShell: "auto" | "bash" | "powershell") => ({
+    roots: ["C:\\Users\\dev\\proj"],
+    rules: [
+      { path: "/tmp/*", effect: "allow" as const },
+      { path: "/tmp/claude-*", effect: "ask" as const },
+      { path: "C:/Tools/*", effect: "allow" as const },
+    ],
+    home: "C:\\Users\\dev",
+    platform: "win32" as const,
+    windowsShell,
+    msys: { tmp: "C:\\Users\\dev\\AppData\\Local\\Temp", root: "C:\\Program Files\\Git" },
+  })
+  const win = (command: string, shell: "auto" | "bash" | "powershell" = "auto") =>
+    outsidePaths(command, winScope(shell), "C:\\Users\\dev\\proj")
+
+  test("POSIX device files and Windows null devices never escalate", () => {
+    for (const shell of ["auto", "bash", "powershell"] as const) {
+      expect(win("make 2>/dev/null >/dev/stderr </dev/fd/3", shell)).toEqual([])
+      expect(win("Get-ChildItem 2>$null", shell)).toEqual([])
+      expect(win("dir >NUL", shell)).toEqual([])
+    }
+  })
+
+  test("/tmp rules match the Git Bash form; /tmp/claude-* still asks", () => {
+    expect(win("cp /tmp/build/x.o /tmp/out/")).toEqual([])
+    expect(win("ls /tmp/claude-1000/x").length).toBe(1)
+  })
+
+  test("project paths in every spelling are in scope, case ignored", () => {
+    expect(win("cat /c/Users/dev/proj/a.txt", "bash")).toEqual([])
+    expect(win("cat /c/Users/dev/proj/a.txt")).toEqual([])
+    expect(win("Get-Content C:\\Users\\dev\\proj\\a.txt")).toEqual([])
+    expect(win("Get-Content c:\\users\\DEV\\proj\\a.txt", "powershell")).toEqual([])
+    expect(win("Get-Content .\\src\\a.ps1", "powershell")).toEqual([])
+    expect(win("type C:/Tools/x/readme.txt")).toEqual([])
+  })
+
+  test("drive, home and parent paths outside the project escalate", () => {
+    expect(win("Get-Content C:\\Windows\\System32\\drivers\\etc\\hosts", "powershell")).toEqual([
+      "C:\\Windows\\System32\\drivers\\etc\\hosts",
+    ])
+    expect(win("Get-Content C:\\Windows\\win.ini")).toEqual(["C:\\Windows\\win.ini"])
+    expect(win("cat ~/.ssh/key")).toEqual(["C:\\Users\\dev\\.ssh\\key"])
+    expect(win("Get-Content ~\\.ssh\\key", "powershell")).toEqual(["C:\\Users\\dev\\.ssh\\key"])
+    expect(win("Get-Content ..\\other\\x.txt", "powershell")).toEqual(["C:\\Users\\dev\\other\\x.txt"])
+    expect(win("cat /c/Windows/win.ini", "bash")).toEqual(["C:\\Windows\\win.ini"])
+  })
+
+  test("Git Bash reads a backslash as an escape", () => {
+    expect(win("cat C:\\Windows\\win.ini", "bash")).toEqual([])
   })
 })
 

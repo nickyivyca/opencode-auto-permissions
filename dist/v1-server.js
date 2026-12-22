@@ -22643,11 +22643,278 @@ Submit the final decision through the requested output format. When structured o
 var REVIEWER_SYSTEM_PROMPT = reviewerSystemPrompt(false);
 
 // src/paths.ts
-import { homedir } from "os";
-import { isAbsolute, relative, resolve as resolve2 } from "path";
+import { homedir as homedir2 } from "os";
+import { posix as posix2, win32 as win322 } from "path";
+
+// src/named-files.ts
+import { existsSync } from "fs";
+import { open, stat } from "fs/promises";
+import { homedir, tmpdir } from "os";
+import { posix, win32 } from "path";
+var READ_MAX_LINES = 2000;
+var READ_MAX_BYTES = 51200;
+var READ_MAX_LINE_CHARS = 2000;
+var BINARY_PROBE_BYTES = 8192;
+var DEFAULT_MAX_OFFERED = 8;
+var MAX_WORDS = 400;
+function commandWords(command, backslash = "escape") {
+  const words = [];
+  let current = "";
+  let quote;
+  let dynamic = false;
+  let started = false;
+  const flush = () => {
+    if (started && !dynamic && current)
+      words.push(current);
+    current = "";
+    dynamic = false;
+    started = false;
+  };
+  for (let index2 = 0;index2 < command.length && words.length < MAX_WORDS; index2++) {
+    const char = command[index2];
+    if (quote) {
+      if (char === quote) {
+        quote = undefined;
+        continue;
+      }
+      if (quote === '"' && (char === "$" || char === "`"))
+        dynamic = true;
+      if (quote === '"' && backslash === "escape" && char === "\\" && index2 + 1 < command.length) {
+        current += command[++index2];
+        continue;
+      }
+      current += char;
+      continue;
+    }
+    if (char === "'" || char === '"') {
+      quote = char;
+      started = true;
+      continue;
+    }
+    if (backslash === "escape" && char === "\\" && index2 + 1 < command.length && command[index2 + 1] !== `
+`) {
+      current += command[++index2];
+      started = true;
+      continue;
+    }
+    if (/\s/.test(char) || ";|&<>()".includes(char)) {
+      flush();
+      continue;
+    }
+    if (char === "$" || char === "`" || char === "*" || char === "?" || char === "[" || char === "{")
+      dynamic = true;
+    current += char;
+    started = true;
+  }
+  flush();
+  return words;
+}
+function windowsWords(command, platform, shell) {
+  if (platform !== "win32" || shell === "bash" || !command.includes("\\"))
+    return commandWords(command);
+  if (shell === "powershell")
+    return commandWords(command, "literal");
+  return [...new Set([...commandWords(command, "literal"), ...commandWords(command)])];
+}
+function pathCandidates(words) {
+  return words.filter((word) => {
+    if (word.startsWith("-"))
+      return false;
+    if (/^[A-Za-z_][A-Za-z0-9_]*=/.test(word))
+      return false;
+    if (/^[a-z][a-z0-9+.-]*:\/\//i.test(word))
+      return false;
+    return true;
+  });
+}
+function looksSecret(path, extra = [], platform = process.platform) {
+  if (SECRET_FOLDER.test(path))
+    return true;
+  if (extra.some((pattern) => wildcard(pattern, path, platform)))
+    return true;
+  const name = (platform === "win32" ? win32 : posix).basename(path).toLowerCase();
+  if (name === ".netrc" || name === ".pgpass" || name === ".npmrc" || name === ".pypirc")
+    return true;
+  if (name.startsWith(".env") || name.endsWith(".env"))
+    return true;
+  if (/^id_[a-z0-9]+/.test(name) || /\.(?:pem|key|p12|pfx|jks|keystore|kdbx|gpg|asc)$/.test(name))
+    return true;
+  return name.split(/[._\-\s]+/).some((part) => SECRET_WORDS.has(part));
+}
+function mayHoldSecrets(path, mode, extra = [], platform = process.platform) {
+  if (platform !== "win32" && (mode & 36) === 0)
+    return true;
+  return looksSecret(path, extra, platform);
+}
+var SECRET_FOLDER = /(?:^|[\\/])(?:\.ssh|\.aws|\.gnupg|\.kube|\.docker|Keychains?|\.?secrets?)(?:[\\/]|$)/i;
+var SECRET_WORDS = new Set([
+  "auth",
+  "secret",
+  "secrets",
+  "token",
+  "tokens",
+  "password",
+  "passwords",
+  "passwd",
+  "credential",
+  "credentials",
+  "creds",
+  "private",
+  "key",
+  "keys",
+  "apikey",
+  "apikeys",
+  "pat",
+  "pats",
+  "bearer"
+]);
+var MSYS_ROOT_MOUNTS = new Set(["usr", "bin", "etc", "opt", "mingw64", "mingw32", "clangarm64", "ucrt64", "lib", "share"]);
+function msysToWindows(path, mounts) {
+  if (!path.startsWith("/") || path.startsWith("//"))
+    return;
+  const drive = /^\/([A-Za-z])(?:\/(.*))?$/.exec(path);
+  if (drive)
+    return `${drive[1].toUpperCase()}:/${drive[2] ?? ""}`;
+  const [first = "", ...rest] = path.slice(1).split("/");
+  const tail = rest.length ? `/${rest.join("/")}` : "";
+  if (first === "tmp")
+    return `${mounts.tmp.replaceAll("\\", "/").replace(/\/$/, "")}${tail}`;
+  if (!mounts.root)
+    return;
+  const root = mounts.root.replaceAll("\\", "/").replace(/\/$/, "");
+  if (first === "")
+    return root;
+  return MSYS_ROOT_MOUNTS.has(first) ? `${root}/${first}${tail}` : undefined;
+}
+function gitForWindowsRoot(env = process.env) {
+  const entries3 = (env.PATH ?? env.Path ?? "").split(";").filter(Boolean);
+  for (const entry of entries3) {
+    const dir = entry.replace(/[\\/]+$/, "");
+    if (!existsSync(win32.join(dir, "git.exe")))
+      continue;
+    const lower = dir.toLowerCase().replaceAll("/", "\\");
+    if (lower.endsWith("\\mingw64\\bin"))
+      return win32.dirname(win32.dirname(dir));
+    if (lower.endsWith("\\cmd") || lower.endsWith("\\bin"))
+      return win32.dirname(dir);
+  }
+  return;
+}
+var cachedMounts;
+function defaultMounts() {
+  if (!cachedMounts) {
+    const root = gitForWindowsRoot();
+    cachedMounts = root ? { tmp: tmpdir(), root } : { tmp: tmpdir() };
+  }
+  return cachedMounts;
+}
+function pathsForWord(word, cwd, options2 = {}) {
+  const platform = options2.platform ?? process.platform;
+  const windows = platform === "win32";
+  const path = windows ? win32 : posix;
+  const home = homedir();
+  const expanded = word === "~" || word.startsWith("~/") || windows && word.startsWith("~\\") ? `${home}${word.slice(1)}` : word;
+  const native = (() => {
+    if (path.isAbsolute(expanded))
+      return cwd && path.isAbsolute(cwd) ? path.resolve(cwd, expanded) : path.resolve(expanded);
+    return cwd && path.isAbsolute(cwd) ? path.resolve(cwd, expanded) : undefined;
+  })();
+  if (!windows)
+    return native ? [native] : [];
+  const shell = options2.windowsShell ?? "auto";
+  const msys = shell === "powershell" ? undefined : msysToWindows(expanded, options2.msys ?? defaultMounts());
+  const translated = msys ? win32.resolve(msys) : undefined;
+  const ordered = shell === "bash" ? [translated, native] : [native, translated];
+  return [...new Set(ordered.filter((item) => !!item))];
+}
+async function findNamedFiles(command, cwd, options2 = {}) {
+  const opts = typeof options2 === "number" ? { max: options2 } : options2;
+  const max6 = opts.max ?? DEFAULT_MAX_OFFERED;
+  const platform = opts.platform ?? process.platform;
+  const seen = new Set;
+  const found = [];
+  for (const word of pathCandidates(windowsWords(command, platform, opts.windowsShell ?? "auto"))) {
+    if (found.length >= max6)
+      break;
+    for (const path of pathsForWord(word, cwd, opts)) {
+      if (seen.has(path))
+        break;
+      const info = await stat(path).catch(() => {
+        return;
+      });
+      if (!info?.isFile())
+        continue;
+      seen.add(path);
+      const withheld = mayHoldSecrets(path, info.mode, opts.secretPaths, platform);
+      found.push({ path, bytes: info.size, ...withheld ? { withheld: "may_hold_secrets" } : {} });
+      break;
+    }
+  }
+  return found;
+}
+async function readPage(path) {
+  let handle;
+  try {
+    handle = await open(path, "r");
+    const buffer = Buffer.alloc(READ_MAX_BYTES);
+    const { bytesRead } = await handle.read(buffer, 0, READ_MAX_BYTES, 0);
+    const info = await handle.stat();
+    const head3 = buffer.subarray(0, bytesRead);
+    if (head3.subarray(0, BINARY_PROBE_BYTES).includes(0))
+      return { path, binary: true };
+    let text = head3.toString("utf8");
+    let truncated = info.size > bytesRead;
+    if (truncated)
+      text = text.replace(/\uFFFD$/, "");
+    let lines = text.split(`
+`);
+    if (truncated && lines.length > 1)
+      lines = lines.slice(0, -1);
+    if (lines.length > READ_MAX_LINES) {
+      lines = lines.slice(0, READ_MAX_LINES);
+      truncated = true;
+    }
+    const shown = lines.map((line) => line.length > READ_MAX_LINE_CHARS ? `${line.slice(0, READ_MAX_LINE_CHARS)}\u2026` : line);
+    return {
+      path,
+      text: shown.join(`
+`),
+      ...truncated ? { truncated: { lines: shown.length, bytes: info.size } } : {}
+    };
+  } catch (error) {
+    return { path, error: error instanceof Error && "code" in error ? String(error.code) : "unreadable" };
+  } finally {
+    await handle?.close();
+  }
+}
+async function readOffered(paths, offered) {
+  const readable = new Map(offered.filter((file) => !file.withheld).map((file) => [file.path, file]));
+  const unique = [...new Set(paths)].filter((path) => readable.has(path));
+  return Promise.all(unique.map((path) => readPage(path)));
+}
+function renderPages(pages) {
+  return pages.map((page) => {
+    if (page.error)
+      return `--- ${page.path}: could not read (${page.error}) ---`;
+    if (page.binary)
+      return `--- ${page.path}: binary file, not shown ---`;
+    const note = page.truncated ? ` (first ${page.truncated.lines} lines shown; the file has ${page.truncated.bytes} bytes)` : "";
+    return `--- ${page.path}${note} ---
+${page.text}
+--- end of ${page.path} ---`;
+  }).join(`
+
+`);
+}
+function pageBytes(pages) {
+  return pages.reduce((sum3, page) => sum3 + (page.text ? Buffer.byteLength(page.text) : 0), 0);
+}
+
+// src/paths.ts
 var ALWAYS_ALLOWED = [/^\/dev\/(?:null|zero|stdin|stdout|stderr|tty)$/, /^\/dev\/fd\/\d+$/];
+var WINDOWS_NULL = /^(?:\$null|nul)$/i;
 var REDIRECT = /^(?:\d*|&)(?:>>?|<|>\||<>)(.*)$/;
-function shellWords(command) {
+function shellWords(command, backslash = "escape") {
   const words = [];
   let text = "";
   let dynamic = false;
@@ -22671,7 +22938,7 @@ function shellWords(command) {
         text += char;
       continue;
     }
-    if (char === "\\" && index2 + 1 < command.length) {
+    if (backslash === "escape" && char === "\\" && index2 + 1 < command.length) {
       text += command[++index2];
       started = true;
       continue;
@@ -22704,8 +22971,9 @@ function shellWords(command) {
   push();
   return words;
 }
-function pathArguments(command, home = homedir()) {
-  const words = shellWords(command);
+function pathArguments(command, home = homedir2(), options2 = {}) {
+  const windows = (options2.platform ?? process.platform) === "win32";
+  const words = shellWords(command, options2.backslash);
   const paths = [];
   const unknown2 = [];
   let redirectNext = false;
@@ -22734,7 +23002,9 @@ function pathArguments(command, home = homedir()) {
         continue;
       }
     }
-    const expanded = expandHome(value3, home);
+    if (windows && WINDOWS_NULL.test(value3))
+      continue;
+    const expanded = expandHome(value3, home, windows);
     const candidate = expanded ?? value3;
     if (word.dynamic && /[$`]/.test(expanded === undefined ? value3 : value3.replace(/^(?:\$HOME|\$\{HOME\})/, ""))) {
       unknown2.push(value3);
@@ -22742,41 +23012,71 @@ function pathArguments(command, home = homedir()) {
     }
     if (candidate.startsWith("/") || candidate.split("/").includes(".."))
       paths.push(candidate);
+    else if (windows && (/^[A-Za-z]:[\\/]|^\\/.test(candidate) || candidate.split(/[\\/]/).includes("..")))
+      paths.push(candidate);
   }
   return { paths, unknown: unknown2 };
 }
-function expandHome(value3, home) {
-  const match8 = /^(?:~|\$HOME|\$\{HOME\})(?=\/|$)/.exec(value3);
+function expandHome(value3, home, windows = false) {
+  const match8 = (windows ? /^(?:~|\$HOME|\$\{HOME\})(?=[\\/]|$)/ : /^(?:~|\$HOME|\$\{HOME\})(?=\/|$)/).exec(value3);
   if (!match8)
     return;
   return `${home}${value3.slice(match8[0].length)}`;
 }
 function outsidePaths(command, scope3, cwd) {
-  const home = scope3.home ?? homedir();
-  const { paths, unknown: unknown2 } = pathArguments(command, home);
+  const home = scope3.home ?? homedir2();
+  const platform = scope3.platform ?? process.platform;
+  if (platform !== "win32") {
+    const { paths: paths2, unknown: unknown3 } = pathArguments(command, home, { platform });
+    const outside2 = [...unknown3];
+    for (const path of paths2) {
+      const absolute = posix2.resolve(cwd, path);
+      if (ALWAYS_ALLOWED.some((pattern) => pattern.test(absolute)))
+        continue;
+      if (scope3.roots.some((root) => inside(root, absolute, platform)))
+        continue;
+      if (ruleEffect(scope3.rules, absolute, platform) === "allow")
+        continue;
+      outside2.push(absolute);
+    }
+    return outside2;
+  }
+  const shell = scope3.windowsShell ?? "auto";
+  const readings = shell === "bash" || !command.includes("\\") ? ["escape"] : shell === "powershell" ? ["literal"] : ["literal", "escape"];
+  const unknown2 = new Set;
+  const paths = new Set;
+  for (const backslash of readings) {
+    const found = pathArguments(command, home, { platform, backslash });
+    for (const word of found.unknown)
+      unknown2.add(word);
+    for (const word of found.paths)
+      paths.add(word);
+  }
   const outside = [...unknown2];
   for (const path of paths) {
-    const absolute = resolve2(cwd, path);
-    if (ALWAYS_ALLOWED.some((pattern) => pattern.test(absolute)))
+    if (path.startsWith("/") && ALWAYS_ALLOWED.some((pattern) => pattern.test(path)))
       continue;
-    if (scope3.roots.some((root) => inside(root, absolute)))
+    const candidates = pathsForWord(path, cwd, { platform, windowsShell: shell, ...scope3.msys ? { msys: scope3.msys } : {} });
+    const raw = path.startsWith("/") ? [path] : [];
+    if (candidates.some((candidate) => scope3.roots.some((root) => inside(root, candidate, platform))))
       continue;
-    if (ruleEffect(scope3.rules, absolute) === "allow")
+    if ([...raw, ...candidates].some((candidate) => ruleEffect(scope3.rules, candidate, platform) === "allow"))
       continue;
-    outside.push(absolute);
+    outside.push(candidates[0] ?? path);
   }
   return outside;
 }
-function ruleEffect(rules, path) {
+function ruleEffect(rules, path, platform) {
   let effect2 = "ask";
   for (const rule of rules)
-    if (wildcard(rule.path, path))
+    if (wildcard(rule.path, path, platform))
       effect2 = rule.effect;
   return effect2;
 }
-function inside(root, path) {
-  const rel = relative(resolve2(root), path);
-  return rel === "" || !rel.startsWith("..") && !isAbsolute(rel);
+function inside(root, path, platform = process.platform) {
+  const lib = platform === "win32" ? win322 : posix2;
+  const rel = lib.relative(lib.resolve(root), path);
+  return rel === "" || !rel.startsWith("..") && !lib.isAbsolute(rel);
 }
 function wildcard(pattern, value3, platform = process.platform) {
   const windows = platform === "win32";
@@ -22785,18 +23085,18 @@ function wildcard(pattern, value3, platform = process.platform) {
   const source = glob.replace(/[.+^${}()|[\]\\]/g, "\\$&").replace(/\*/g, ".*").replace(/\?/g, ".");
   return new RegExp(`^${source}$`, windows ? "si" : "s").test(subject);
 }
-function expandRulePath(path, home = homedir()) {
+function expandRulePath(path, home = homedir2()) {
   return path === "~" ? home : path.startsWith("~/") ? `${home}${path.slice(1)}` : path;
 }
 
 // src/trusted-paths.ts
 import { readFile } from "fs/promises";
-import { homedir as homedir2 } from "os";
-import { join as join2, posix } from "path";
+import { homedir as homedir3 } from "os";
+import { join as join2, posix as posix3 } from "path";
 var TRUSTED_PATHS_FILE = "trusted-paths.json";
 function createTrustedPaths(options2) {
   const windows = (options2.platform ?? process.platform) === "win32";
-  const home = options2.home ?? homedir2();
+  const home = options2.home ?? homedir3();
   const loadFile = async (path) => {
     let text;
     try {
@@ -22851,13 +23151,13 @@ function createTrustedPaths(options2) {
     }
   };
 }
-function parseTrustedList(value3, home = homedir2()) {
+function parseTrustedList(value3, home = homedir3()) {
   const list = Array.isArray(value3) ? value3 : isRecord(value3) && Array.isArray(value3.paths) ? value3.paths : undefined;
   if (!list)
     throw new Error('A trusted-paths list must be a list of { "path": string, "effect": "allow" | "ask" }');
   return list.map((rule) => parseTrustedRule(rule, home));
 }
-function parseTrustedRule(rule, home = homedir2()) {
+function parseTrustedRule(rule, home = homedir3()) {
   const invalid2 = () => new Error('A trusted-paths entry must be { "path": absolute or ~ path, "effect": "allow" | "ask" }');
   if (!isRecord(rule))
     throw invalid2();
@@ -22890,7 +23190,7 @@ function normalisePath(raw, windows, stripContents) {
     prefix = value3.slice(0, 2);
     value3 = value3.slice(2);
   }
-  let normalised = posix.normalize(value3);
+  let normalised = posix3.normalize(value3);
   if (normalised.length > 1 && normalised.endsWith("/"))
     normalised = normalised.slice(0, -1);
   const result3 = prefix + normalised;
@@ -22915,13 +23215,13 @@ function isRecord(value3) {
 }
 
 // src/diagnostics.ts
-import { mkdir, open, readFile as readFile2, writeFile } from "fs/promises";
-import { homedir as homedir3 } from "os";
+import { mkdir, open as open2, readFile as readFile2, writeFile } from "fs/promises";
+import { homedir as homedir4 } from "os";
 import { dirname, join as join3 } from "path";
 var MAX_RECORDS = 100;
 var queues = new Map;
 function defaultDiagnosticsPath() {
-  const stateRoot = process.env.XDG_STATE_HOME ?? join3(homedir3(), ".local", "state");
+  const stateRoot = process.env.XDG_STATE_HOME ?? join3(homedir4(), ".local", "state");
   return join3(stateRoot, "opencode", "auto-permissions", "decisions.jsonl");
 }
 function writeDiagnostic(path, record2) {
@@ -23011,7 +23311,7 @@ async function appendBounded(path, record2) {
 `, { mode: 384 });
     return;
   }
-  const handle = await open(path, "a");
+  const handle = await open2(path, "a");
   try {
     await handle.appendFile(line, "utf8");
   } finally {
@@ -23021,10 +23321,10 @@ async function appendBounded(path, record2) {
 
 // src/usage.ts
 import { appendFile, mkdir as mkdir2 } from "fs/promises";
-import { homedir as homedir4 } from "os";
+import { homedir as homedir5 } from "os";
 import { dirname as dirname2, join as join4 } from "path";
 function defaultUsagePath() {
-  const stateRoot = process.env.XDG_STATE_HOME ?? join4(homedir4(), ".local", "state");
+  const stateRoot = process.env.XDG_STATE_HOME ?? join4(homedir5(), ".local", "state");
   return join4(stateRoot, "opencode", "auto-permissions", "usage.jsonl");
 }
 function writeUsage(path, record2) {
@@ -23457,267 +23757,10 @@ function isPluginContinuation(text) {
 // src/evaluate.ts
 import { randomUUID } from "crypto";
 
-// src/named-files.ts
-import { existsSync } from "fs";
-import { open as open2, stat } from "fs/promises";
-import { homedir as homedir5, tmpdir } from "os";
-import { posix as posix2, win32 } from "path";
-var READ_MAX_LINES = 2000;
-var READ_MAX_BYTES = 51200;
-var READ_MAX_LINE_CHARS = 2000;
-var BINARY_PROBE_BYTES = 8192;
-var DEFAULT_MAX_OFFERED = 8;
-var MAX_WORDS = 400;
-function commandWords(command) {
-  const words = [];
-  let current = "";
-  let quote;
-  let dynamic = false;
-  let started = false;
-  const flush = () => {
-    if (started && !dynamic && current)
-      words.push(current);
-    current = "";
-    dynamic = false;
-    started = false;
-  };
-  for (let index2 = 0;index2 < command.length && words.length < MAX_WORDS; index2++) {
-    const char = command[index2];
-    if (quote) {
-      if (char === quote) {
-        quote = undefined;
-        continue;
-      }
-      if (quote === '"' && (char === "$" || char === "`"))
-        dynamic = true;
-      if (quote === '"' && char === "\\" && index2 + 1 < command.length) {
-        current += command[++index2];
-        continue;
-      }
-      current += char;
-      continue;
-    }
-    if (char === "'" || char === '"') {
-      quote = char;
-      started = true;
-      continue;
-    }
-    if (char === "\\" && index2 + 1 < command.length && command[index2 + 1] !== `
-`) {
-      current += command[++index2];
-      started = true;
-      continue;
-    }
-    if (/\s/.test(char) || ";|&<>()".includes(char)) {
-      flush();
-      continue;
-    }
-    if (char === "$" || char === "`" || char === "*" || char === "?" || char === "[" || char === "{")
-      dynamic = true;
-    current += char;
-    started = true;
-  }
-  flush();
-  return words;
-}
-function pathCandidates(words) {
-  return words.filter((word) => {
-    if (word.startsWith("-"))
-      return false;
-    if (/^[A-Za-z_][A-Za-z0-9_]*=/.test(word))
-      return false;
-    if (/^[a-z][a-z0-9+.-]*:\/\//i.test(word))
-      return false;
-    return true;
-  });
-}
-function looksSecret(path, extra = [], platform = process.platform) {
-  if (SECRET_FOLDER.test(path))
-    return true;
-  if (extra.some((pattern) => wildcard(pattern, path, platform)))
-    return true;
-  const name = (platform === "win32" ? win32 : posix2).basename(path).toLowerCase();
-  if (name === ".netrc" || name === ".pgpass" || name === ".npmrc" || name === ".pypirc")
-    return true;
-  if (name.startsWith(".env") || name.endsWith(".env"))
-    return true;
-  if (/^id_[a-z0-9]+/.test(name) || /\.(?:pem|key|p12|pfx|jks|keystore|kdbx|gpg|asc)$/.test(name))
-    return true;
-  return name.split(/[._\-\s]+/).some((part) => SECRET_WORDS.has(part));
-}
-function mayHoldSecrets(path, mode, extra = [], platform = process.platform) {
-  if (platform !== "win32" && (mode & 36) === 0)
-    return true;
-  return looksSecret(path, extra, platform);
-}
-var SECRET_FOLDER = /(?:^|[\\/])(?:\.ssh|\.aws|\.gnupg|\.kube|\.docker|Keychains?|\.?secrets?)(?:[\\/]|$)/i;
-var SECRET_WORDS = new Set([
-  "auth",
-  "secret",
-  "secrets",
-  "token",
-  "tokens",
-  "password",
-  "passwords",
-  "passwd",
-  "credential",
-  "credentials",
-  "creds",
-  "private",
-  "key",
-  "keys",
-  "apikey",
-  "apikeys",
-  "pat",
-  "pats",
-  "bearer"
-]);
-var MSYS_ROOT_MOUNTS = new Set(["usr", "bin", "etc", "opt", "mingw64", "mingw32", "clangarm64", "ucrt64", "lib", "share"]);
-function msysToWindows(path, mounts) {
-  if (!path.startsWith("/") || path.startsWith("//"))
-    return;
-  const drive = /^\/([A-Za-z])(?:\/(.*))?$/.exec(path);
-  if (drive)
-    return `${drive[1].toUpperCase()}:/${drive[2] ?? ""}`;
-  const [first = "", ...rest] = path.slice(1).split("/");
-  const tail = rest.length ? `/${rest.join("/")}` : "";
-  if (first === "tmp")
-    return `${mounts.tmp.replaceAll("\\", "/").replace(/\/$/, "")}${tail}`;
-  if (!mounts.root)
-    return;
-  const root = mounts.root.replaceAll("\\", "/").replace(/\/$/, "");
-  if (first === "")
-    return root;
-  return MSYS_ROOT_MOUNTS.has(first) ? `${root}/${first}${tail}` : undefined;
-}
-function gitForWindowsRoot(env = process.env) {
-  const entries3 = (env.PATH ?? env.Path ?? "").split(";").filter(Boolean);
-  for (const entry of entries3) {
-    const dir = entry.replace(/[\\/]+$/, "");
-    if (!existsSync(win32.join(dir, "git.exe")))
-      continue;
-    const lower = dir.toLowerCase().replaceAll("/", "\\");
-    if (lower.endsWith("\\mingw64\\bin"))
-      return win32.dirname(win32.dirname(dir));
-    if (lower.endsWith("\\cmd") || lower.endsWith("\\bin"))
-      return win32.dirname(dir);
-  }
-  return;
-}
-var cachedMounts;
-function defaultMounts() {
-  if (!cachedMounts) {
-    const root = gitForWindowsRoot();
-    cachedMounts = root ? { tmp: tmpdir(), root } : { tmp: tmpdir() };
-  }
-  return cachedMounts;
-}
-function pathsForWord(word, cwd, options2 = {}) {
-  const platform = options2.platform ?? process.platform;
-  const windows = platform === "win32";
-  const path = windows ? win32 : posix2;
-  const home = homedir5();
-  const expanded = word === "~" || word.startsWith("~/") ? `${home}${word.slice(1)}` : word;
-  const native = (() => {
-    if (path.isAbsolute(expanded))
-      return cwd && path.isAbsolute(cwd) ? path.resolve(cwd, expanded) : path.resolve(expanded);
-    return cwd && path.isAbsolute(cwd) ? path.resolve(cwd, expanded) : undefined;
-  })();
-  if (!windows)
-    return native ? [native] : [];
-  const shell = options2.windowsShell ?? "auto";
-  const msys = shell === "powershell" ? undefined : msysToWindows(expanded, options2.msys ?? defaultMounts());
-  const translated = msys ? win32.resolve(msys) : undefined;
-  const ordered = shell === "bash" ? [translated, native] : [native, translated];
-  return [...new Set(ordered.filter((item) => !!item))];
-}
-async function findNamedFiles(command, cwd, options2 = {}) {
-  const opts = typeof options2 === "number" ? { max: options2 } : options2;
-  const max6 = opts.max ?? DEFAULT_MAX_OFFERED;
-  const platform = opts.platform ?? process.platform;
-  const seen = new Set;
-  const found = [];
-  for (const word of pathCandidates(commandWords(command))) {
-    if (found.length >= max6)
-      break;
-    for (const path of pathsForWord(word, cwd, opts)) {
-      if (seen.has(path))
-        break;
-      const info = await stat(path).catch(() => {
-        return;
-      });
-      if (!info?.isFile())
-        continue;
-      seen.add(path);
-      const withheld = mayHoldSecrets(path, info.mode, opts.secretPaths, platform);
-      found.push({ path, bytes: info.size, ...withheld ? { withheld: "may_hold_secrets" } : {} });
-      break;
-    }
-  }
-  return found;
-}
-async function readPage(path) {
-  let handle;
-  try {
-    handle = await open2(path, "r");
-    const buffer = Buffer.alloc(READ_MAX_BYTES);
-    const { bytesRead } = await handle.read(buffer, 0, READ_MAX_BYTES, 0);
-    const info = await handle.stat();
-    const head3 = buffer.subarray(0, bytesRead);
-    if (head3.subarray(0, BINARY_PROBE_BYTES).includes(0))
-      return { path, binary: true };
-    let text = head3.toString("utf8");
-    let truncated = info.size > bytesRead;
-    if (truncated)
-      text = text.replace(/\uFFFD$/, "");
-    let lines = text.split(`
-`);
-    if (truncated && lines.length > 1)
-      lines = lines.slice(0, -1);
-    if (lines.length > READ_MAX_LINES) {
-      lines = lines.slice(0, READ_MAX_LINES);
-      truncated = true;
-    }
-    const shown = lines.map((line) => line.length > READ_MAX_LINE_CHARS ? `${line.slice(0, READ_MAX_LINE_CHARS)}\u2026` : line);
-    return {
-      path,
-      text: shown.join(`
-`),
-      ...truncated ? { truncated: { lines: shown.length, bytes: info.size } } : {}
-    };
-  } catch (error) {
-    return { path, error: error instanceof Error && "code" in error ? String(error.code) : "unreadable" };
-  } finally {
-    await handle?.close();
-  }
-}
-async function readOffered(paths, offered) {
-  const readable = new Map(offered.filter((file) => !file.withheld).map((file) => [file.path, file]));
-  const unique = [...new Set(paths)].filter((path) => readable.has(path));
-  return Promise.all(unique.map((path) => readPage(path)));
-}
-function renderPages(pages) {
-  return pages.map((page) => {
-    if (page.error)
-      return `--- ${page.path}: could not read (${page.error}) ---`;
-    if (page.binary)
-      return `--- ${page.path}: binary file, not shown ---`;
-    const note = page.truncated ? ` (first ${page.truncated.lines} lines shown; the file has ${page.truncated.bytes} bytes)` : "";
-    return `--- ${page.path}${note} ---
-${page.text}
---- end of ${page.path} ---`;
-  }).join(`
-
-`);
-}
-function pageBytes(pages) {
-  return pages.reduce((sum3, page) => sum3 + (page.text ? Buffer.byteLength(page.text) : 0), 0);
-}
-
 // src/instructions.ts
 import { readFile as readFile3, stat as stat2 } from "fs/promises";
 import { homedir as osHomedir } from "os";
-import { dirname as dirname3, isAbsolute as isAbsolute2, join as join5, relative as relative2, resolve as resolve3 } from "path";
+import { dirname as dirname3, isAbsolute, join as join5, relative, resolve as resolve2 } from "path";
 var OPENING_TAG = "<instruction_file";
 var CLOSING_TAG = "</instruction_file>";
 async function discoverInstructionPaths(location, environment = {}) {
@@ -23732,7 +23775,7 @@ async function discoverInstructionPaths(location, environment = {}) {
   ];
   for (const file of globalFiles) {
     if (await exists2(file)) {
-      paths.add(resolve3(file));
+      paths.add(resolve2(file));
       break;
     }
   }
@@ -23742,7 +23785,7 @@ async function discoverInstructionPaths(location, environment = {}) {
       const matches = await findUp(file, location.directory, location.worktree);
       if (matches.length > 0) {
         for (const match8 of matches)
-          paths.add(resolve3(match8));
+          paths.add(resolve2(match8));
         break;
       }
     }
@@ -23759,20 +23802,20 @@ async function discoverInstructionPathsV2(location, environment = {}) {
   const globalFiles = [join5(configDirectory, "AGENTS.md"), ...claude ? [join5(home, ".claude", "CLAUDE.md")] : []];
   for (const file of globalFiles) {
     if (await exists2(file)) {
-      paths.add(resolve3(file));
+      paths.add(resolve2(file));
       break;
     }
   }
-  const start = resolve3(location.directory);
-  const root = location.projectRoot ? resolve3(location.projectRoot) : undefined;
+  const start = resolve2(location.directory);
+  const root = location.projectRoot ? resolve2(location.projectRoot) : undefined;
   if (project && (root === undefined || containsDirectory(root, start))) {
-    const stop = containsDirectory(resolve3(home), start) ? resolve3(home) : root;
+    const stop = containsDirectory(resolve2(home), start) ? resolve2(home) : root;
     const names = claude ? ["AGENTS.md", "CLAUDE.md"] : ["AGENTS.md"];
     for (const directory2 of ancestors(start, stop)) {
       for (const name of names) {
         const file = join5(directory2, name);
         if (await exists2(file)) {
-          paths.add(resolve3(file));
+          paths.add(resolve2(file));
           break;
         }
       }
@@ -23798,8 +23841,8 @@ function ancestors(start, stop) {
   return dirs;
 }
 function containsDirectory(parent, child) {
-  const rel = relative2(parent, child);
-  return rel === "" || !rel.startsWith("..") && !isAbsolute2(rel);
+  const rel = relative(parent, child);
+  return rel === "" || !rel.startsWith("..") && !isAbsolute(rel);
 }
 function explicitInstructionPaths(paths, directory2, environment = {}) {
   const env = environment.env ?? process.env;
@@ -23807,9 +23850,9 @@ function explicitInstructionPaths(paths, directory2, environment = {}) {
   return paths.flatMap((path) => {
     if (path.startsWith("~/"))
       return [join5(home, path.slice(2))];
-    if (isAbsolute2(path))
-      return [resolve3(path)];
-    return directory2 ? [resolve3(directory2, path)] : [];
+    if (isAbsolute(path))
+      return [resolve2(path)];
+    return directory2 ? [resolve2(directory2, path)] : [];
   });
 }
 async function readInstructionFiles(paths, onMissing) {
@@ -23824,7 +23867,7 @@ async function readInstructionFiles(paths, onMissing) {
   return files.filter((file) => file !== undefined);
 }
 function renderInstructions(files, maxChars) {
-  const text = files.map((file) => `${OPENING_TAG} path=${JSON.stringify(file.path)}>
+  const text = files.map((file) => `${OPENING_TAG} path="${attribute(file.path)}">
 ${neutralize(file.content)}
 ${CLOSING_TAG}`).join(`
 
@@ -23844,6 +23887,9 @@ ${CLOSING_TAG}`).join(`
     chars: text.length,
     truncated: true
   };
+}
+function attribute(value3) {
+  return value3.replaceAll("&", "&amp;").replaceAll('"', "&quot;").replaceAll("<", "&lt;").replaceAll(">", "&gt;");
 }
 function neutralize(content) {
   return content.replace(/<\/\s*instruction_file\s*>/gi, "<\\/instruction_file>");
@@ -23877,7 +23923,7 @@ function truthy(value3) {
 
 // src/evaluate.ts
 import { homedir as homedir6 } from "os";
-import { basename, extname, isAbsolute as isAbsolute3, resolve as resolve4 } from "path";
+import { basename, extname, isAbsolute as isAbsolute2, resolve as resolve3 } from "path";
 function settleEffect(before, outcome, config, required3) {
   if (before === "deny")
     return { effect: "deny" };
@@ -23955,7 +24001,7 @@ function outsidePathCount(event, config, location) {
   if (!cwd)
     return 0;
   const roots = [cwd, ...location?.project?.directory ? [location.project.directory] : []];
-  return event.resources.reduce((count, command) => count + outsidePaths(command, { roots, rules: config.outsidePaths }, cwd).length, 0);
+  return event.resources.reduce((count, command) => count + outsidePaths(command, { roots, rules: config.outsidePaths, ...config.windowsShell ? { windowsShell: config.windowsShell } : {} }, cwd).length, 0);
 }
 var INSTRUCTION_NAMES = new Set(["agents.md", "claude.md", "context.md", "skill.md"]);
 var AGENT_FOLDERS = [".opencode", ".claude", ".agents"];
@@ -23966,12 +24012,12 @@ function writeReviewTargets(event, config, location, env = process.env) {
     return [];
   const cwd = location?.directory;
   const home = homedir6();
-  const globalDir = resolve4(globalConfigDirectory(env, home, config.globalConfigDir));
-  const explicit = Array.isArray(config.instructions) ? config.instructions.map((path) => resolve4(cwd ?? home, path.startsWith("~/") ? `${home}${path.slice(1)}` : path)) : [];
+  const globalDir = resolve3(globalConfigDirectory(env, home, config.globalConfigDir));
+  const explicit = Array.isArray(config.instructions) ? config.instructions.map((path) => resolve3(cwd ?? home, path.startsWith("~/") ? `${home}${path.slice(1)}` : path)) : [];
   const skip = new Set(config.writeReviewSkip);
   const folders = new Set([...AGENT_FOLDERS, ...TOOL_FOLDERS, ...config.agentFolders].map((name) => name.toLowerCase()));
   return event.resources.filter((raw) => {
-    const path = isAbsolute3(raw) || !cwd ? resolve4(raw) : resolve4(cwd, raw);
+    const path = isAbsolute2(raw) || !cwd ? resolve3(raw) : resolve3(cwd, raw);
     if (!skip.has(extname(path).toLowerCase()))
       return true;
     const name = basename(path).toLowerCase();
@@ -23996,13 +24042,13 @@ function writeSkipSettles(event, config, location, env = process.env) {
   if (event.metadata?.required === true || event.resources.length === 0)
     return false;
   const cwd = location?.directory;
-  if (!cwd || !isAbsolute3(cwd))
+  if (!cwd || !isAbsolute2(cwd))
     return false;
   if (writeReviewTargets(event, config, location, env).length > 0)
     return false;
   const roots = [cwd, ...location?.project?.directory ? [location.project.directory] : []];
   return event.resources.every((raw) => {
-    const path = isAbsolute3(raw) ? resolve4(raw) : resolve4(cwd, raw);
+    const path = isAbsolute2(raw) ? resolve3(raw) : resolve3(cwd, raw);
     return roots.some((root) => inside(root, path));
   });
 }
@@ -25406,7 +25452,7 @@ async function batchDecision(context3, client, config, batch, request3, input, s
   const generation = batch.generation(sessionID);
   batch.mark(sessionID, messageID, group.map((member) => member.callID));
   let finish;
-  batch.track(sessionID, messageID, others.map((member) => member.callID), new Promise((resolve5) => finish = resolve5));
+  batch.track(sessionID, messageID, others.map((member) => member.callID), new Promise((resolve4) => finish = resolve4));
   try {
     const callIDs = group.map((member) => member.callID);
     const spec = {
@@ -25680,11 +25726,11 @@ function diagnosticsPath(options2) {
   }
 }
 function delay3(milliseconds, signal) {
-  return new Promise((resolve5) => {
-    const timer = setTimeout(resolve5, milliseconds);
+  return new Promise((resolve4) => {
+    const timer = setTimeout(resolve4, milliseconds);
     signal.addEventListener("abort", () => {
       clearTimeout(timer);
-      resolve5();
+      resolve4();
     }, { once: true });
   });
 }
@@ -25724,7 +25770,7 @@ function isRecord6(value3) {
 
 // src/edit-batch.ts
 import { createHash } from "crypto";
-import { posix as posix3 } from "path";
+import { posix as posix4 } from "path";
 var BATCH_TOOLS = new Set(["edit", "write"]);
 var BATCH_CLEAR_EVENTS = [
   "session.inbox.enqueued",
@@ -25945,7 +25991,7 @@ function normaliseFilePath(raw, directory2, windows) {
     prefix = value3.slice(0, 2);
     value3 = value3.slice(2);
   }
-  let normalised = posix3.normalize(value3);
+  let normalised = posix4.normalize(value3);
   if (normalised.length > 1 && normalised.endsWith("/"))
     normalised = normalised.slice(0, -1);
   const result3 = prefix + normalised;

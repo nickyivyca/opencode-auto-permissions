@@ -1,5 +1,6 @@
 import { homedir } from "node:os"
-import { isAbsolute, relative, resolve } from "node:path"
+import { posix, win32 } from "node:path"
+import { pathsForWord, type MsysMounts, type WindowsShell } from "./named-files.ts"
 
 /**
  * Outside-path routing for shell commands (OpenCode 2.x evaluate hook only).
@@ -29,14 +30,23 @@ export interface PathScope {
   // Ordered, last match wins, as in OpenCode's own rules. Unmatched outside paths ask.
   rules: OutsidePathRule[]
   home?: string
+  // Windows only: how the shell reads paths (option windowsShell) and, for tests, the MSYS mounts.
+  platform?: NodeJS.Platform
+  windowsShell?: WindowsShell
+  msys?: MsysMounts
 }
 
 // Device files every shell uses for redirection; never worth a review.
 const ALWAYS_ALLOWED = [/^\/dev\/(?:null|zero|stdin|stdout|stderr|tty)$/, /^\/dev\/fd\/\d+$/]
+// PowerShell and cmd null devices, as redirect targets (`2>$null`, `>NUL`). Windows only.
+const WINDOWS_NULL = /^(?:\$null|nul)$/i
 const REDIRECT = /^(?:\d*|&)(?:>>?|<|>\||<>)(.*)$/
 
 /** Splits one simple command into words, honouring quotes and backslashes. Dynamic parts are marked. */
-export function shellWords(command: string): Array<{ text: string; dynamic: boolean; quoted: boolean }> {
+export function shellWords(
+  command: string,
+  backslash: "escape" | "literal" = "escape",
+): Array<{ text: string; dynamic: boolean; quoted: boolean }> {
   const words: Array<{ text: string; dynamic: boolean; quoted: boolean }> = []
   let text = ""
   let dynamic = false
@@ -57,7 +67,7 @@ export function shellWords(command: string): Array<{ text: string; dynamic: bool
       else text += char
       continue
     }
-    if (char === "\\" && index + 1 < command.length) {
+    if (backslash === "escape" && char === "\\" && index + 1 < command.length) {
       text += command[++index]
       started = true
       continue
@@ -94,8 +104,13 @@ export function shellWords(command: string): Array<{ text: string; dynamic: bool
  * redirect target or a `--option=value` with such a value. Words with other
  * `$` or backtick expansions are returned as unknown.
  */
-export function pathArguments(command: string, home = homedir()): { paths: string[]; unknown: string[] } {
-  const words = shellWords(command)
+export function pathArguments(
+  command: string,
+  home = homedir(),
+  options: { platform?: NodeJS.Platform; backslash?: "escape" | "literal" } = {},
+): { paths: string[]; unknown: string[] } {
+  const windows = (options.platform ?? process.platform) === "win32"
+  const words = shellWords(command, options.backslash)
   const paths: string[] = []
   const unknown: string[] = []
   let redirectNext = false
@@ -124,7 +139,8 @@ export function pathArguments(command: string, home = homedir()): { paths: strin
         continue
       }
     }
-    const expanded = expandHome(value, home)
+    if (windows && WINDOWS_NULL.test(value)) continue
+    const expanded = expandHome(value, home, windows)
     const candidate = expanded ?? value
     // Any expansion left after the home prefix makes the target unknowable here. Single-quoted
     // text is literal, so only words the tokenizer marked dynamic count.
@@ -133,13 +149,15 @@ export function pathArguments(command: string, home = homedir()): { paths: strin
       continue
     }
     if (candidate.startsWith("/") || candidate.split("/").includes("..")) paths.push(candidate)
+    // Windows: drive paths (C:\x, C:/x), UNC and current-drive roots (\\server, \x), and ..\ segments.
+    else if (windows && (/^[A-Za-z]:[\\/]|^\\/.test(candidate) || candidate.split(/[\\/]/).includes(".."))) paths.push(candidate)
   }
   return { paths, unknown }
 }
 
 /** `~`, `~/x`, `$HOME`, `${HOME}`, `$HOME/x`; undefined when the word has no home prefix. */
-function expandHome(value: string, home: string): string | undefined {
-  const match = /^(?:~|\$HOME|\$\{HOME\})(?=\/|$)/.exec(value)
+function expandHome(value: string, home: string, windows = false): string | undefined {
+  const match = (windows ? /^(?:~|\$HOME|\$\{HOME\})(?=[\\/]|$)/ : /^(?:~|\$HOME|\$\{HOME\})(?=\/|$)/).exec(value)
   if (!match) return undefined
   return `${home}${value.slice(match[0].length)}`
 }
@@ -147,27 +165,54 @@ function expandHome(value: string, home: string): string | undefined {
 /** The arguments of `command` that are outside the scope, resolved; unknown words count as outside. */
 export function outsidePaths(command: string, scope: PathScope, cwd: string): string[] {
   const home = scope.home ?? homedir()
-  const { paths, unknown } = pathArguments(command, home)
+  const platform = scope.platform ?? process.platform
+  if (platform !== "win32") {
+    const { paths, unknown } = pathArguments(command, home, { platform })
+    const outside = [...unknown]
+    for (const path of paths) {
+      const absolute = posix.resolve(cwd, path)
+      if (ALWAYS_ALLOWED.some((pattern) => pattern.test(absolute))) continue
+      if (scope.roots.some((root) => inside(root, absolute, platform))) continue
+      if (ruleEffect(scope.rules, absolute, platform) === "allow") continue
+      outside.push(absolute)
+    }
+    return outside
+  }
+  // Windows. Git Bash reads `\` as an escape and PowerShell as a separator; "auto" tries both readings.
+  // A word is in scope when any of the paths it may mean is: its Git Bash form (/tmp/x, against rules
+  // written that way), the drive path Git Bash maps it to, or the native path.
+  const shell = scope.windowsShell ?? "auto"
+  const readings: Array<"escape" | "literal"> =
+    shell === "bash" || !command.includes("\\") ? ["escape"] : shell === "powershell" ? ["literal"] : ["literal", "escape"]
+  const unknown = new Set<string>()
+  const paths = new Set<string>()
+  for (const backslash of readings) {
+    const found = pathArguments(command, home, { platform, backslash })
+    for (const word of found.unknown) unknown.add(word)
+    for (const word of found.paths) paths.add(word)
+  }
   const outside = [...unknown]
   for (const path of paths) {
-    const absolute = resolve(cwd, path)
-    if (ALWAYS_ALLOWED.some((pattern) => pattern.test(absolute))) continue
-    if (scope.roots.some((root) => inside(root, absolute))) continue
-    if (ruleEffect(scope.rules, absolute) === "allow") continue
-    outside.push(absolute)
+    if (path.startsWith("/") && ALWAYS_ALLOWED.some((pattern) => pattern.test(path))) continue
+    const candidates = pathsForWord(path, cwd, { platform, windowsShell: shell, ...(scope.msys ? { msys: scope.msys } : {}) })
+    const raw = path.startsWith("/") ? [path] : []
+    if (candidates.some((candidate) => scope.roots.some((root) => inside(root, candidate, platform)))) continue
+    if ([...raw, ...candidates].some((candidate) => ruleEffect(scope.rules, candidate, platform) === "allow")) continue
+    outside.push(candidates[0] ?? path)
   }
   return outside
 }
 
-function ruleEffect(rules: OutsidePathRule[], path: string): "allow" | "ask" {
+function ruleEffect(rules: OutsidePathRule[], path: string, platform: NodeJS.Platform): "allow" | "ask" {
   let effect: "allow" | "ask" = "ask"
-  for (const rule of rules) if (wildcard(rule.path, path)) effect = rule.effect
+  for (const rule of rules) if (wildcard(rule.path, path, platform)) effect = rule.effect
   return effect
 }
 
-export function inside(root: string, path: string): boolean {
-  const rel = relative(resolve(root), path)
-  return rel === "" || (!rel.startsWith("..") && !isAbsolute(rel))
+export function inside(root: string, path: string, platform: NodeJS.Platform = process.platform): boolean {
+  const lib = platform === "win32" ? win32 : posix
+  const rel = lib.relative(lib.resolve(root), path)
+  return rel === "" || (!rel.startsWith("..") && !lib.isAbsolute(rel))
 }
 
 /**

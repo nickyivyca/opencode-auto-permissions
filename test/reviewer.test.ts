@@ -2,6 +2,7 @@ import { describe, expect, test } from "bun:test"
 import { mkdir, mkdtemp, readFile, realpath, rm, writeFile } from "node:fs/promises"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
+import { flushDiagnostics } from "../src/diagnostics.ts"
 import { installReviewer } from "../src/reviewer.ts"
 import type { PermissionRequest, ReviewerClient, RuntimeContext } from "../src/types.ts"
 
@@ -798,8 +799,10 @@ describe("installReviewer", () => {
       app.emit("permission.v2.asked", app.requests.at(-1))
       for (let attempt = 0; attempt < 50 && !app.replies.some((reply) => reply.requestID === id); attempt++) await settle()
     }
-    const records = async () => (await readFile(log, "utf8").catch(() => ""))
-      .split("\n").filter(Boolean).map((line) => JSON.parse(line))
+    const records = async () => {
+      await flushDiagnostics()
+      return (await readFile(log, "utf8").catch(() => "")).split("\n").filter(Boolean).map((line) => JSON.parse(line))
+    }
     try {
       await review("per_1")
       await writeFile(rules, `Rule version two.\n${"x".repeat(2_000)}\nNever push to main.`)

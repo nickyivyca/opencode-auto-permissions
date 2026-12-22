@@ -1,5 +1,6 @@
 import { describe, expect, test } from "bun:test"
 import { DEFAULT_WRITE_REVIEW_SKIP, parseConfig } from "../src/config.ts"
+import { join } from "node:path"
 
 describe("parseConfig", () => {
   test("parses an arbitrary provider/model reference", () => {
@@ -138,7 +139,7 @@ describe("parseConfig", () => {
   })
 
   test("enables bounded diagnostics with a default or explicit path", () => {
-    expect(parseConfig({ model: "a/b", debug: true }).diagnosticsPath).toEndWith("opencode/auto-permissions/decisions.jsonl")
+    expect(parseConfig({ model: "a/b", debug: true }).diagnosticsPath).toEndWith(join("opencode", "auto-permissions", "decisions.jsonl"))
     expect(parseConfig({ model: "a/b", debug: "/tmp/decisions.jsonl" }).diagnosticsPath).toBe("/tmp/decisions.jsonl")
     expect(parseConfig({ model: "a/b", usage: true }).usagePath).toEndWith("opencode/auto-permissions/usage.jsonl")
     expect(parseConfig({ model: "a/b", usage: "/tmp/usage.jsonl" }).usagePath).toBe("/tmp/usage.jsonl")

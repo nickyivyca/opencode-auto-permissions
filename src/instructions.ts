@@ -185,7 +185,7 @@ export function renderInstructions(
   maxChars: number,
 ): { text: string; chars: number; truncated: boolean } {
   const text = files
-    .map((file) => `${OPENING_TAG} path=${JSON.stringify(file.path)}>\n${neutralize(file.content)}\n${CLOSING_TAG}`)
+    .map((file) => `${OPENING_TAG} path="${attribute(file.path)}">\n${neutralize(file.content)}\n${CLOSING_TAG}`)
     .join("\n\n")
   if (text.length <= maxChars) return { text, chars: text.length, truncated: false }
   const marker = (omitted: number) => `\n\n[... ${omitted} characters omitted by Auto Permissions ...]\n\n`
@@ -197,6 +197,11 @@ export function renderInstructions(
     chars: text.length,
     truncated: true,
   }
+}
+
+// XML attribute escaping, not JSON: JSON doubles every backslash in a Windows path.
+function attribute(value: string): string {
+  return value.replaceAll("&", "&amp;").replaceAll('"', "&quot;").replaceAll("<", "&lt;").replaceAll(">", "&gt;")
 }
 
 function neutralize(content: string): string {

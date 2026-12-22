@@ -40,7 +40,7 @@ export interface FilePage {
  * redirections treated as separators. Words with expansions or globs are skipped: the plugin does
  * not run the shell, so it cannot know what they become.
  */
-export function commandWords(command: string): string[] {
+export function commandWords(command: string, backslash: "escape" | "literal" = "escape"): string[] {
   const words: string[] = []
   let current = ""
   let quote: "'" | '"' | undefined
@@ -60,7 +60,7 @@ export function commandWords(command: string): string[] {
         continue
       }
       if (quote === '"' && (char === "$" || char === "`")) dynamic = true
-      if (quote === '"' && char === "\\" && index + 1 < command.length) {
+      if (quote === '"' && backslash === "escape" && char === "\\" && index + 1 < command.length) {
         current += command[++index]
         continue
       }
@@ -72,7 +72,7 @@ export function commandWords(command: string): string[] {
       started = true
       continue
     }
-    if (char === "\\" && index + 1 < command.length && command[index + 1] !== "\n") {
+    if (backslash === "escape" && char === "\\" && index + 1 < command.length && command[index + 1] !== "\n") {
       current += command[++index]
       started = true
       continue
@@ -87,6 +87,17 @@ export function commandWords(command: string): string[] {
   }
   flush()
   return words
+}
+
+/**
+ * The words of a command as the shell may read them. A POSIX shell (Git Bash) reads `\` as an escape;
+ * PowerShell reads it as a literal path separator (its escape is the backtick). With "auto" both
+ * readings are tried, PowerShell's first. Elsewhere the POSIX reading only.
+ */
+export function windowsWords(command: string, platform: NodeJS.Platform, shell: WindowsShell): string[] {
+  if (platform !== "win32" || shell === "bash" || !command.includes("\\")) return commandWords(command)
+  if (shell === "powershell") return commandWords(command, "literal")
+  return [...new Set([...commandWords(command, "literal"), ...commandWords(command)])]
 }
 
 /** Candidate path words: not options, not assignments, not URLs. */
@@ -212,7 +223,7 @@ export function pathsForWord(word: string, cwd: string | undefined, options: Nam
   const windows = platform === "win32"
   const path = windows ? win32 : posix
   const home = homedir()
-  const expanded = word === "~" || word.startsWith("~/") ? `${home}${word.slice(1)}` : word
+  const expanded = word === "~" || word.startsWith("~/") || (windows && word.startsWith("~\\")) ? `${home}${word.slice(1)}` : word
   const native = (() => {
     if (path.isAbsolute(expanded)) return cwd && path.isAbsolute(cwd) ? path.resolve(cwd, expanded) : path.resolve(expanded)
     return cwd && path.isAbsolute(cwd) ? path.resolve(cwd, expanded) : undefined
@@ -236,7 +247,7 @@ export async function findNamedFiles(
   const platform = opts.platform ?? process.platform
   const seen = new Set<string>()
   const found: NamedFile[] = []
-  for (const word of pathCandidates(commandWords(command))) {
+  for (const word of pathCandidates(windowsWords(command, platform, opts.windowsShell ?? "auto"))) {
     if (found.length >= max) break
     for (const path of pathsForWord(word, cwd, opts)) {
       if (seen.has(path)) break

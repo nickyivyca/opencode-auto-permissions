@@ -6,7 +6,8 @@ import server from "../src/server.ts"
 import { parseConfig } from "../src/config.ts"
 import { writeReviewTargets, writeSkipSettles } from "../src/evaluate.ts"
 import { wildcard } from "../src/paths.ts"
-import { findNamedFiles, looksSecret, mayHoldSecrets, msysToWindows, pathsForWord, readOffered } from "../src/named-files.ts"
+import { findNamedFiles, looksSecret, mayHoldSecrets, msysToWindows, pathsForWord, readOffered, windowsWords } from "../src/named-files.ts"
+import { renderInstructions } from "../src/instructions.ts"
 import { reviewerSystemPrompt } from "../src/agent.ts"
 import { floorServer, settle } from "./floor-server.ts"
 
@@ -168,7 +169,7 @@ describe("secret withholding", () => {
       await writeFile(join(dir, "service pat.txt"), "not-a-real-token\n", { mode: 0o644 })
       await writeFile(join(dir, "run.sh"), "echo hi\n", { mode: 0o644 })
       const files = await findNamedFiles(`bash run.sh "secrets/service pat.txt" 'service pat.txt'`, dir)
-      expect(files.map((file) => [file.path.slice(dir.length), file.withheld ?? null])).toEqual([
+      expect(files.map((file) => [file.path.slice(dir.length).replaceAll("\\", "/"), file.withheld ?? null])).toEqual([
         ["/run.sh", null],
         ["/secrets/service pat.txt", "may_hold_secrets"],
         ["/service pat.txt", "may_hold_secrets"],
@@ -214,5 +215,24 @@ describe("Git Bash (MSYS) paths on Windows", () => {
     expect(pathsForWord("/c/Users/dev/x.py", "C:\\proj", { ...base, windowsShell: "powershell" })).toEqual(["C:\\c\\Users\\dev\\x.py"])
     expect(pathsForWord("x.py", "C:\\proj", { ...base, windowsShell: "bash" })).toEqual(["C:\\proj\\x.py"])
     expect(pathsForWord("/tmp/x.sh", "/w", { platform: "linux" })).toEqual(["/tmp/x.sh"])
+  })
+})
+
+describe("PowerShell backslashes", () => {
+  test("powershell reads \\ as a separator, bash as an escape, auto tries both", () => {
+    const command = "Get-Content .\\hello.ps1 C:\\Users\\dev\\proj\\a.ps1"
+    expect(windowsWords(command, "win32", "powershell")).toEqual(["Get-Content", ".\\hello.ps1", "C:\\Users\\dev\\proj\\a.ps1"])
+    expect(windowsWords(command, "win32", "bash")).toEqual(["Get-Content", ".hello.ps1", "C:Usersdevproja.ps1"])
+    expect(windowsWords(command, "win32", "auto")).toEqual([
+      "Get-Content", ".\\hello.ps1", "C:\\Users\\dev\\proj\\a.ps1", ".hello.ps1", "C:Usersdevproja.ps1",
+    ])
+    expect(windowsWords(command, "linux", "powershell")).toEqual(["Get-Content", ".hello.ps1", "C:Usersdevproja.ps1"])
+  })
+})
+
+describe("instruction file paths", () => {
+  test("are XML attribute text, so Windows backslashes are not doubled", () => {
+    const { text } = renderInstructions([{ path: 'C:\\Users\\dev\\a"b\\AGENTS.md', content: "rule" }], 10_000)
+    expect(text).toStartWith('<instruction_file path="C:\\Users\\dev\\a&quot;b\\AGENTS.md">')
   })
 })

@@ -1,7 +1,7 @@
 import { afterEach, describe, expect, test } from "bun:test"
 import { chmod, mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises"
 import { homedir, tmpdir } from "node:os"
-import { join } from "node:path"
+import { join, resolve } from "node:path"
 import server from "../src/server.ts"
 import { commandWords, findNamedFiles, mayHoldSecrets, readOffered, readPage, READ_MAX_LINES } from "../src/named-files.ts"
 import { parseDecisionOrRead } from "../src/verdict.ts"
@@ -34,8 +34,8 @@ describe("commandWords", () => {
 
 describe("mayHoldSecrets", () => {
   test("by mode, folder and name parts", () => {
-    expect(mayHoldSecrets("/w/run.sh", 0o100600)).toBe(true)
-    expect(mayHoldSecrets("/w/run.sh", 0o100644)).toBe(false)
+    expect(mayHoldSecrets("/w/run.sh", 0o100600, [], "linux")).toBe(true)
+    expect(mayHoldSecrets("/w/run.sh", 0o100644, [], "linux")).toBe(false)
     expect(mayHoldSecrets("/home/dev/.ssh/config", 0o100644)).toBe(true)
     expect(mayHoldSecrets("/w/server-auth.env", 0o100644)).toBe(true)
     expect(mayHoldSecrets("/w/.env.local", 0o100644)).toBe(true)
@@ -60,7 +60,8 @@ describe("findNamedFiles", () => {
     expect(await findNamedFiles("bash a.sh", undefined)).toEqual([])
   })
 
-  test("an owner-only file is listed as withheld", async () => {
+  // POSIX modes only; Windows has none (see "Windows has no modes").
+  test.skipIf(process.platform === "win32")("an owner-only file is listed as withheld", async () => {
     const dir = await tempDir()
     await writeFile(join(dir, "vars.sh"), "PASSWORD=x\n")
     await chmod(join(dir, "vars.sh"), 0o600)
@@ -159,7 +160,7 @@ describe("writeReviewTargets", () => {
   })
 
   test("writeReviewAlways, explicit instructions, and a replaced skip list", () => {
-    expect(targets(["docs/policy.md", "rules.md"], { writeReviewAlways: ["/home/dev/proj/docs/*"], instructions: ["rules.md"] }))
+    expect(targets(["docs/policy.md", "rules.md"], { writeReviewAlways: [`${resolve("/home/dev/proj/docs")}/*`], instructions: ["rules.md"] }))
       .toEqual(["docs/policy.md", "rules.md"])
     expect(targets(["a.json", "b.md"], { writeReviewSkip: [".json"] })).toEqual(["b.md"])
   })
