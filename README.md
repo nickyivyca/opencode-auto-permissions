@@ -241,7 +241,9 @@ Avoid an all-`ask` configuration unless you are evaluating the plugin in `shadow
 
 ### Example: a real OpenCode 2.x setup
 
-This is the maintainer's own server configuration. Paths are replaced with `true`, which writes the logs to the default place. Rules for other plugins' tools are left out. OpenCode adds these rules after its built-in ones (`*` allow, `*.env` read ask), and the last matching rule wins.
+This is the maintainer's own server configuration. Paths are replaced with `true`, which writes the logs to the default place. Rules for other plugins' tools are left out.
+
+OpenCode adds the top-level `permissions` to every agent, after that agent's built-in rules, and the last matching rule wins. For the default `build` and `general` agents the built-in rules are `*` allow and `*.env` read ask, so the top-level rules only make them stricter. But the same rules would also override the built-in denies of the read-only agents: `edit * allow` would let `plan` and `explore` edit, and `title` and `summary` deny everything. The `agents` block puts those denies back; OpenCode applies it after the top-level rules. OpenCode leaves a tool out of an agent's tool list when its action is denied for every resource, so with this block `explore` is not offered `edit` or `write` at all.
 
 ```json
 {
@@ -257,6 +259,18 @@ This is the maintainer's own server configuration. Paths are replaced with `true
     { "action": "external_directory", "resource": "/tmp/*", "effect": "allow" },
     { "action": "external_directory", "resource": "/tmp/claude-*", "effect": "ask" }
   ],
+  "agents": {
+    "plan": {
+      "permissions": [
+        { "action": "edit", "resource": "*", "effect": "deny" },
+        { "action": "edit", "resource": "~/.opencode/plan/*", "effect": "allow" },
+        { "action": "external_directory", "resource": "~/.opencode/plan/*", "effect": "allow" }
+      ]
+    },
+    "explore": { "permissions": [{ "action": "edit", "resource": "*", "effect": "deny" }] },
+    "title": { "permissions": [{ "action": "*", "resource": "*", "effect": "deny" }] },
+    "summary": { "permissions": [{ "action": "*", "resource": "*", "effect": "deny" }] }
+  },
   "plugins": [
     {
       "package": "opencode-auto-permissions",
@@ -280,11 +294,11 @@ This is the maintainer's own server configuration. Paths are replaced with `true
 }
 ```
 
-`reviewPath` is not set, so the review runs in the evaluate hook (`"evaluate"`). `outsidePaths` acts only on shell commands the rules allow, so with `shell` set to `ask` it changes nothing here. With this configuration, a tool call goes through these steps:
+`plan` may write only its plan files, which OpenCode keeps in `~/.opencode/plan/`, outside every project; the `external_directory` allow lets those writes skip the reviewer. If other plugins add tools, deny them for `explore` too. `reviewPath` is not set, so the review runs in the evaluate hook (`"evaluate"`). `outsidePaths` acts only on shell commands the rules allow, so with `shell` set to `ask` it changes nothing here. With this configuration, a tool call from the `build` or `general` agent goes through these steps:
 
 ```mermaid
 flowchart TD
-    call(["Tool call"]) --> rules{"OpenCode rules<br>last match wins"}
+    call(["Tool call"]) --> rules{"OpenCode rules for the agent<br>built-in, then top-level, then agents block<br>last match wins"}
     rules -->|deny| blocked1["Blocked<br>no hook runs"]
     rules -->|"allow: read, glob, grep, web,<br>paths under /tmp"| run1["Runs<br>no review, no card"]
     rules -->|"allow: edit"| skip{"writeReview: every file<br>a skip-listed type, such as .md,<br>and not always reviewed?"}
