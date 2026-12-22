@@ -165,15 +165,22 @@ function ruleEffect(rules: OutsidePathRule[], path: string): "allow" | "ask" {
   return effect
 }
 
-function inside(root: string, path: string): boolean {
+export function inside(root: string, path: string): boolean {
   const rel = relative(resolve(root), path)
   return rel === "" || (!rel.startsWith("..") && !isAbsolute(rel))
 }
 
-/** OpenCode-style wildcard: `*` matches any run of characters, `/` included; `?` one character. */
-export function wildcard(pattern: string, value: string): boolean {
-  const source = pattern.replace(/[.+^${}()|[\]\\]/g, "\\$&").replace(/\*/g, ".*").replace(/\?/g, ".")
-  return new RegExp(`^${source}$`, "s").test(value)
+/**
+ * OpenCode-style wildcard: `*` matches any run of characters, `/` included; `?` one character. On
+ * Windows, as in OpenCode's own Wildcard.match, `\` and `/` are the same separator on both sides and
+ * case is ignored, so `~/projects/*` matches `C:\Users\dev\projects\x`.
+ */
+export function wildcard(pattern: string, value: string, platform: NodeJS.Platform = process.platform): boolean {
+  const windows = platform === "win32"
+  const subject = windows ? value.replaceAll("\\", "/") : value
+  const glob = windows ? pattern.replaceAll("\\", "/") : pattern
+  const source = glob.replace(/[.+^${}()|[\]\\]/g, "\\$&").replace(/\*/g, ".*").replace(/\?/g, ".")
+  return new RegExp(`^${source}$`, windows ? "si" : "s").test(subject)
 }
 
 /** Expands a leading `~` in configured paths. */

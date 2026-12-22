@@ -1,7 +1,7 @@
 import { REVIEWER_AGENT_ID } from "./agent.ts"
 import type { Config } from "./config.ts"
 import { outsidePathCount, writeReviewTargets, type EvaluateLocation, type PermissionEffect, type PermissionEvaluation, type PermissionHookDomain } from "./evaluate.ts"
-import type { PermissionRequest } from "./types.ts"
+import type { Decision, PermissionRequest } from "./types.ts"
 
 const LEDGER_LIMIT = 512
 const LEDGER_TTL_MS = 15 * 60_000
@@ -12,17 +12,27 @@ const LEDGER_TTL_MS = 15 * 60_000
  * raised to ask is answered "once", and a settled ask stays with the human.
  */
 export interface SettledLedger {
-  record(key: string, settled: PermissionEffect): void
+  // decision: how the hook settled it, when that was not a model review (trusted path, write skip).
+  record(key: string, settled: PermissionEffect, decision?: Decision): void
   lookup(key: string): PermissionEffect | undefined
+  decision(key: string): Decision | undefined
   clear(): void
 }
 
 export function createSettledLedger(now: () => number = Date.now): SettledLedger {
-  const records = new Map<string, { settled: PermissionEffect; at: number }>()
-  return {
-    record(key, settled) {
+  const records = new Map<string, { settled: PermissionEffect; decision?: Decision; at: number }>()
+  const live = (key: string) => {
+    const entry = records.get(key)
+    if (entry && now() - entry.at > LEDGER_TTL_MS) {
       records.delete(key)
-      records.set(key, { settled, at: now() })
+      return undefined
+    }
+    return entry
+  }
+  return {
+    record(key, settled, decision) {
+      records.delete(key)
+      records.set(key, { settled, ...(decision ? { decision } : {}), at: now() })
       while (records.size > LEDGER_LIMIT) {
         const oldest = records.keys().next().value
         if (oldest === undefined) break
@@ -30,13 +40,10 @@ export function createSettledLedger(now: () => number = Date.now): SettledLedger
       }
     },
     lookup(key) {
-      const entry = records.get(key)
-      if (!entry) return undefined
-      if (now() - entry.at > LEDGER_TTL_MS) {
-        records.delete(key)
-        return undefined
-      }
-      return entry.settled
+      return live(key)?.settled
+    },
+    decision(key) {
+      return live(key)?.decision
     },
     clear() {
       records.clear()

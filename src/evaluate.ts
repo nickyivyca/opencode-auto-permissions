@@ -5,10 +5,11 @@ import { denialContinuation, normalizeAskedEvent } from "./context.ts"
 import { describeError, failureCategory, writeDiagnostic } from "./diagnostics.ts"
 import type { Decider, DecisionSource } from "./reviewer.ts"
 import type { Decision, PermissionRequest } from "./types.ts"
-import { outsidePaths, wildcard } from "./paths.ts"
+import { inside, outsidePaths, wildcard } from "./paths.ts"
+import { looksSecret } from "./named-files.ts"
 import { globalConfigDirectory } from "./instructions.ts"
 import { homedir } from "node:os"
-import { basename, extname, isAbsolute, resolve, sep } from "node:path"
+import { basename, extname, isAbsolute, resolve } from "node:path"
 import type { TrustedPaths } from "./trusted-paths.ts"
 
 export type PermissionEffect = "allow" | "ask" | "deny"
@@ -161,19 +162,30 @@ export function outsidePathCount(
   )
 }
 
-// Always reviewed under writeReview, whatever their extension: files agents read as instructions.
+// Always reviewed under writeReview, whatever their extension: files agents read as instructions,
+// folders agents load config from, and folders whose files tools run or load (.git hooks, editor tasks).
 const INSTRUCTION_NAMES = new Set(["agents.md", "claude.md", "context.md", "skill.md"])
-const AGENT_FOLDERS = new Set([".opencode", ".claude"])
+const AGENT_FOLDERS = [".opencode", ".claude", ".agents"]
+const TOOL_FOLDERS = [".git", ".vscode", ".idea"]
+// Text files that programs read as input: pip requirements and constraints, CMake.
+const PROGRAM_TEXT = /^(?:(?:requirements|constraints)[^\\/]*\.txt|cmakelists\.txt)$/
+
+type WriteReviewConfig = Pick<
+  Config,
+  "writeReview" | "writeReviewSkip" | "writeReviewAlways" | "instructions" | "globalConfigDir" | "agentFolders" | "secretPaths"
+>
 
 /**
  * writeReview: the files of an allowed write or edit that go to review. A file is skipped only when
  * its extension is in writeReviewSkip and it is not an instruction file, not in an agent folder
- * (.opencode, .claude, the global config directory), not an `instructions` entry, and not matched by
- * writeReviewAlways. Paths are resolved against the session's folder.
+ * (.opencode, .claude, .agents, agentFolders, the global config directory) or a tool folder (.git,
+ * .vscode, .idea), not a text file programs read (requirements*.txt, CMakeLists.txt), not a path that
+ * may hold secrets, not an `instructions` entry, and not matched by writeReviewAlways. Paths are
+ * resolved against the session's folder.
  */
 export function writeReviewTargets(
   event: Pick<PermissionEvaluation, "action" | "effect" | "resources">,
-  config: Pick<Config, "writeReview" | "writeReviewSkip" | "writeReviewAlways" | "instructions" | "globalConfigDir">,
+  config: WriteReviewConfig,
   location: EvaluateLocation | undefined,
   env: Readonly<Record<string, string | undefined>> = process.env,
 ): string[] {
@@ -185,14 +197,42 @@ export function writeReviewTargets(
     ? config.instructions.map((path) => resolve(cwd ?? home, path.startsWith("~/") ? `${home}${path.slice(1)}` : path))
     : []
   const skip = new Set(config.writeReviewSkip)
+  const folders = new Set([...AGENT_FOLDERS, ...TOOL_FOLDERS, ...config.agentFolders].map((name) => name.toLowerCase()))
   return event.resources.filter((raw) => {
     const path = isAbsolute(raw) || !cwd ? resolve(raw) : resolve(cwd, raw)
     if (!skip.has(extname(path).toLowerCase())) return true
-    if (INSTRUCTION_NAMES.has(basename(path).toLowerCase())) return true
-    if (path.split(sep).some((part) => AGENT_FOLDERS.has(part))) return true
-    if (path === globalDir || path.startsWith(globalDir + sep)) return true
+    const name = basename(path).toLowerCase()
+    if (INSTRUCTION_NAMES.has(name) || PROGRAM_TEXT.test(name)) return true
+    if (path.split(/[\\/]/).some((part) => folders.has(part.toLowerCase()))) return true
+    if (inside(globalDir, path)) return true
     if (explicit.includes(path)) return true
+    if (looksSecret(path, config.secretPaths)) return true
     return config.writeReviewAlways.some((pattern) => wildcard(pattern, path))
+  })
+}
+
+/**
+ * writeReview with a later hook (reviewPath "auto"): an allowed edit whose files are all skip-listed
+ * and inside the session's project is settled in the evaluate hook with no model call, so the ask a
+ * later hook publishes is answered from the ledger. Never in escalate-only or shadow mode, never for a
+ * `required` request, never for a file writeReviewTargets keeps for review.
+ */
+export function writeSkipSettles(
+  event: Pick<PermissionEvaluation, "agent" | "action" | "effect" | "resources" | "metadata">,
+  config: WriteReviewConfig & Pick<Config, "mode" | "shadow">,
+  location: EvaluateLocation | undefined,
+  env: Readonly<Record<string, string | undefined>> = process.env,
+): boolean {
+  if (!config.writeReview || config.shadow || config.mode !== "may-allow") return false
+  if (event.agent === REVIEWER_AGENT_ID || event.effect !== "allow" || event.action !== "edit") return false
+  if (event.metadata?.required === true || event.resources.length === 0) return false
+  const cwd = location?.directory
+  if (!cwd || !isAbsolute(cwd)) return false
+  if (writeReviewTargets(event, config, location, env).length > 0) return false
+  const roots = [cwd, ...(location?.project?.directory ? [location.project.directory] : [])]
+  return event.resources.every((raw) => {
+    const path = isAbsolute(raw) ? resolve(raw) : resolve(cwd, raw)
+    return roots.some((root) => inside(root, path))
   })
 }
 
@@ -201,14 +241,44 @@ export function installEvaluateHook(
   decider: Decider,
   config: Config,
   location?: EvaluateLocation,
-  onSettled?: (event: PermissionEvaluation, settled: PermissionEffect) => void,
+  onSettled?: (event: PermissionEvaluation, settled: PermissionEffect, decision?: Decision) => void,
   trusted?: TrustedPaths,
 ): Promise<unknown> {
   return permission.hook("evaluate", async (event) => {
     if (event.agent === REVIEWER_AGENT_ID) return
     const outside = outsidePathCount(event, config, location)
     const writes = outside === 0 ? writeReviewTargets(event, config, location).length : 0
-    if (outside === 0 && writes === 0 && !shouldReview(event, config)) return
+    if (outside === 0 && writes === 0 && !shouldReview(event, config)) {
+      // Only with a ledger (reviewPath "auto"): without a later hook the allow already stands, and a
+      // line per skipped edit would crowd real decisions out of the capped debug log.
+      if (onSettled && writeSkipSettles(event, config, location)) {
+        const decision: Decision = {
+          kind: "allow",
+          reasonCode: "write_skip",
+          reason: "Every file in this edit is a skip-listed type inside the project; writeReview does not review it.",
+        }
+        writeDiagnostic(config.diagnosticsPath, {
+          timestamp: new Date().toISOString(),
+          event: "decision",
+          requestID: `eval_${randomUUID()}`,
+          sessionID: event.sessionID,
+          protocol: "v2-evaluate" as const,
+          action: event.action,
+          resourceCount: event.resources.length,
+          elapsedMs: 0,
+          mode: config.mode,
+          effectBefore: event.effect,
+          effectAfter: event.effect,
+          shadow: config.shadow,
+          source: "write_skip",
+          decision: decision.kind,
+          reasonCode: decision.reasonCode,
+          reason: decision.reason,
+        })
+        onSettled(event, "allow", decision)
+      }
+      return
+    }
     const request = evaluationRequest(event)
     if (!request) return
     const original = event.effect
@@ -240,7 +310,7 @@ export function installEvaluateHook(
         reason: settlement.decision.reason,
         trustedPathMatches: settlement.matches,
       })
-      onSettled?.(event, effect)
+      onSettled?.(event, effect, settlement.decision)
       if (!config.shadow) event.effect = "allow"
       return
     }

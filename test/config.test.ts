@@ -31,6 +31,9 @@ describe("parseConfig", () => {
       writeReview: false,
       writeReviewSkip: DEFAULT_WRITE_REVIEW_SKIP,
       writeReviewAlways: [],
+      agentFolders: [],
+      secretPaths: [],
+      windowsShell: "auto",
     })
   })
 

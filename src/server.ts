@@ -209,7 +209,7 @@ async function installServerReplyReviewer(
         decider,
         config,
         context.location,
-        (event, effect) => settled.record(evaluationKey(event), effect),
+        (event, effect, decision) => settled.record(evaluationKey(event), effect, decision),
         trusted,
       )
       stopEvaluate = () => {

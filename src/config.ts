@@ -3,6 +3,7 @@ import { expandRulePath, type OutsidePathRule } from "./paths.ts"
 import { parseTrustedRule } from "./trusted-paths.ts"
 import { defaultDiagnosticsPath } from "./diagnostics.ts"
 import { defaultUsagePath } from "./usage.ts"
+import type { WindowsShell } from "./named-files.ts"
 
 const DEFAULT_TIMEOUT_MS = 30_000
 const MAX_TIMEOUT_MS = 900_000
@@ -77,6 +78,15 @@ export interface Config {
   writeReviewSkip: string[]
   // Wildcard paths (OpenCode style, `~` expanded) reviewed even when their extension is skipped.
   writeReviewAlways: string[]
+  // Folder names whose files agents load as config or instructions, reviewed whatever their
+  // extension. Added to the built-in .opencode, .claude and .agents.
+  agentFolders: string[]
+  // Wildcard paths (`~` expanded) that may hold secrets, added to the built-in patterns: readFiles
+  // lists them but never reads them, and writeReview always reviews writes to them.
+  secretPaths: string[]
+  // Windows only: how the shell tool's paths are read. "bash" (Git Bash): "/c/x" and "/tmp/x" are
+  // MSYS paths. "powershell": native paths only. "auto": native first, then MSYS.
+  windowsShell: WindowsShell
 }
 
 export function parseConfig(options: Readonly<Record<string, unknown>>): Config {
@@ -127,7 +137,24 @@ export function parseConfig(options: Readonly<Record<string, unknown>>): Config 
     writeReview: parseBoolean(options.writeReview, "writeReview"),
     writeReviewSkip: parseExtensions(options.writeReviewSkip),
     writeReviewAlways: parseStringList(options.writeReviewAlways, "writeReviewAlways").map((path) => expandRulePath(path)),
+    agentFolders: parseFolderNames(options.agentFolders),
+    secretPaths: parseStringList(options.secretPaths, "secretPaths").map((path) => expandRulePath(path)),
+    windowsShell: parseWindowsShell(options.windowsShell),
   }
+}
+
+function parseFolderNames(value: unknown): string[] {
+  if (value === undefined) return []
+  if (!Array.isArray(value) || !value.every((item) => typeof item === "string" && /^[^\\/]+$/.test(item.trim()) && item.trim())) {
+    throw new Error('Auto Permissions agentFolders must be a list of folder names such as ".agents"')
+  }
+  return value.map((item: string) => item.trim())
+}
+
+function parseWindowsShell(value: unknown): WindowsShell {
+  if (value === undefined) return "auto"
+  if (value === "auto" || value === "bash" || value === "powershell") return value
+  throw new Error('Auto Permissions windowsShell must be "auto", "bash", or "powershell"')
 }
 
 function parseExtensions(value: unknown): string[] {

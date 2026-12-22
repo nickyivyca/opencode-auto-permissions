@@ -15,7 +15,7 @@ import {
 } from "./instructions.ts"
 import { applyDeterministicPolicy } from "./policy.ts"
 import { buildBatchReviewPrompt, buildReadFollowUp, buildReviewPrompt } from "./prompt.ts"
-import { findNamedFiles, pageBytes, readOffered, renderPages, type NamedFile } from "./named-files.ts"
+import { findNamedFiles, pageBytes, readOffered, renderPages, type NamedFile, type NamedFileOptions } from "./named-files.ts"
 import type {
   Decision,
   PermissionProtocol,
@@ -58,7 +58,7 @@ export interface HumanFallback {
   settled?: SettledLedger
 }
 
-export type DecisionSource = "policy" | "model" | "session" | "evaluate" | "trusted_path" | "batch"
+export type DecisionSource = "policy" | "model" | "session" | "evaluate" | "trusted_path" | "write_skip" | "batch"
 
 export interface DecisionOutcome {
   decision: Decision
@@ -201,12 +201,15 @@ export function installReviewer(context: RuntimeContext, overrides: ReviewerOver
         writeSkipped(config, asked, "settled_by_evaluate")
         return
       }
+      const how = fallback?.settled?.decision(requestKey(asked))
       prior = {
-        decision: {
-          kind: "allow",
-          reasonCode: "evaluate_review_reused",
-          reason: "The evaluate hook's review allowed this request; a later permission hook raised it to ask.",
-        },
+        decision: how
+          ? { ...how, reason: `${how.reason} Settled in the evaluate hook; a later permission hook raised it to ask.` }
+          : {
+              kind: "allow",
+              reasonCode: "evaluate_review_reused",
+              reason: "The evaluate hook's review allowed this request; a later permission hook raised it to ask.",
+            },
         source: "evaluate",
       }
     }
@@ -605,12 +608,16 @@ async function withNamedFiles(context: RuntimeContext, config: Config, input: Re
   if (action === "shell" || action === "bash") {
     const command = typeof tool.command === "string" ? tool.command : resources.join("\n")
     const cwd = typeof tool.workdir === "string" ? tool.workdir : input.context.directory
-    files = await findNamedFiles(command, cwd, config.readFilesMax)
+    files = await findNamedFiles(command, cwd, namedFileOptions(config))
   } else if (action === "edit") {
     const quoted = resources.map((path) => `'${path.replaceAll("'", "'\\''")}'`).join(" ")
-    files = await findNamedFiles(quoted, input.context.directory, config.readFilesMax)
+    files = await findNamedFiles(quoted, input.context.directory, namedFileOptions(config))
   }
   return files.length ? { ...input, files } : input
+}
+
+function namedFileOptions(config: Config): NamedFileOptions {
+  return { max: config.readFilesMax, secretPaths: config.secretPaths, windowsShell: config.windowsShell }
 }
 
 /** What one model review asks for and how its reply is read. */

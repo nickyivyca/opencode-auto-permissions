@@ -1,6 +1,8 @@
+import { existsSync } from "node:fs"
 import { open, stat } from "node:fs/promises"
-import { homedir } from "node:os"
-import { basename, isAbsolute, resolve } from "node:path"
+import { homedir, tmpdir } from "node:os"
+import { posix, win32 } from "node:path"
+import { wildcard } from "./paths.ts"
 
 /**
  * readFiles: the files a shell command names, offered to the reviewer by path and size only. The
@@ -98,49 +100,153 @@ function pathCandidates(words: string[]): string[] {
 }
 
 /**
- * Files that may hold secrets are listed but never read: by folder (.ssh, .aws, .gnupg), by name
- * (.env files, keys, credentials, tokens, passwords, auth), and by mode: a file that only its owner
- * may read is treated as private, whatever its name.
+ * Paths that may hold secrets, by path alone: folders (.ssh, .aws, .gnupg, secret, secrets, ...), names
+ * (.env files, keys, credentials, tokens, passwords, personal access tokens), and the configured
+ * secretPaths wildcards. Name words match whole name parts only, so tokenizer.py, keyboard.sh and
+ * path.py stay readable while server-auth.json and "service pat.txt" do not.
  */
-export function mayHoldSecrets(path: string, mode: number): boolean {
-  if ((mode & 0o044) === 0) return true
-  if (/(?:^|[\\/])(?:\.ssh|\.aws|\.gnupg|\.kube|\.docker|Keychains?)(?:[\\/]|$)/i.test(path)) return true
-  const name = basename(path).toLowerCase()
+export function looksSecret(
+  path: string,
+  extra: ReadonlyArray<string> = [],
+  platform: NodeJS.Platform = process.platform,
+): boolean {
+  if (SECRET_FOLDER.test(path)) return true
+  if (extra.some((pattern) => wildcard(pattern, path, platform))) return true
+  const name = (platform === "win32" ? win32 : posix).basename(path).toLowerCase()
   if (name === ".netrc" || name === ".pgpass" || name === ".npmrc" || name === ".pypirc") return true
   if (name.startsWith(".env") || name.endsWith(".env")) return true
   if (/^id_[a-z0-9]+/.test(name) || /\.(?:pem|key|p12|pfx|jks|keystore|kdbx|gpg|asc)$/.test(name)) return true
   return name.split(/[._\-\s]+/).some((part) => SECRET_WORDS.has(part))
 }
 
-// Whole name parts only, so tokenizer.py and keyboard.sh stay readable while server-auth.json does not.
+/**
+ * readFiles: a file that may hold secrets is listed but never read. A file only its owner may read
+ * is treated as private whatever its name (POSIX modes; Windows has none, so there only the path counts).
+ */
+export function mayHoldSecrets(
+  path: string,
+  mode: number,
+  extra: ReadonlyArray<string> = [],
+  platform: NodeJS.Platform = process.platform,
+): boolean {
+  if (platform !== "win32" && (mode & 0o044) === 0) return true
+  return looksSecret(path, extra, platform)
+}
+
+const SECRET_FOLDER = /(?:^|[\\/])(?:\.ssh|\.aws|\.gnupg|\.kube|\.docker|Keychains?|\.?secrets?)(?:[\\/]|$)/i
+
+// Whole name parts only. "pat" is a personal access token ("github_pat.txt", "service pat.txt").
 const SECRET_WORDS = new Set([
   "auth", "secret", "secrets", "token", "tokens", "password", "passwords", "passwd", "credential",
-  "credentials", "creds", "private", "key", "keys", "apikey", "apikeys",
+  "credentials", "creds", "private", "key", "keys", "apikey", "apikeys", "pat", "pats", "bearer",
 ])
+
+/** How the shell tool's paths are read on Windows. Elsewhere paths are POSIX and this is ignored. */
+export type WindowsShell = "auto" | "bash" | "powershell"
+
+export interface NamedFileOptions {
+  max?: number
+  // Wildcards withheld in addition to the built-in secret patterns (option secretPaths).
+  secretPaths?: ReadonlyArray<string>
+  windowsShell?: WindowsShell
+  platform?: NodeJS.Platform
+  // MSYS mount points, for tests. Defaults: /tmp is the user's temp folder, the rest the Git root.
+  msys?: MsysMounts
+}
+
+export interface MsysMounts {
+  tmp: string
+  root?: string
+}
+
+const MSYS_ROOT_MOUNTS = new Set(["usr", "bin", "etc", "opt", "mingw64", "mingw32", "clangarm64", "ucrt64", "lib", "share"])
+
+/**
+ * A Git Bash (MSYS) path as Windows sees it: "/c/Users/x" is "C:/Users/x", "/tmp/x" is under the
+ * user's temp folder (Git for Windows mounts /tmp as usertemp), and "/usr", "/etc", "/mingw64" and
+ * the like are under the Git root. Undefined when the word is not an MSYS path or its mount is unknown.
+ */
+export function msysToWindows(path: string, mounts: MsysMounts): string | undefined {
+  if (!path.startsWith("/") || path.startsWith("//")) return undefined
+  const drive = /^\/([A-Za-z])(?:\/(.*))?$/.exec(path)
+  if (drive) return `${drive[1]!.toUpperCase()}:/${drive[2] ?? ""}`
+  const [first = "", ...rest] = path.slice(1).split("/")
+  const tail = rest.length ? `/${rest.join("/")}` : ""
+  if (first === "tmp") return `${mounts.tmp.replaceAll("\\", "/").replace(/\/$/, "")}${tail}`
+  if (!mounts.root) return undefined
+  const root = mounts.root.replaceAll("\\", "/").replace(/\/$/, "")
+  if (first === "") return root
+  return MSYS_ROOT_MOUNTS.has(first) ? `${root}/${first}${tail}` : undefined
+}
+
+/** The Git for Windows root, found from git.exe on PATH (<root>/cmd, <root>/bin or <root>/mingw64/bin). */
+export function gitForWindowsRoot(env: Readonly<Record<string, string | undefined>> = process.env): string | undefined {
+  const entries = (env.PATH ?? env.Path ?? "").split(";").filter(Boolean)
+  for (const entry of entries) {
+    const dir = entry.replace(/[\\/]+$/, "")
+    // git.exe only: System32 has a bash.exe too (the WSL launcher).
+    if (!existsSync(win32.join(dir, "git.exe"))) continue
+    const lower = dir.toLowerCase().replaceAll("/", "\\")
+    if (lower.endsWith("\\mingw64\\bin")) return win32.dirname(win32.dirname(dir))
+    if (lower.endsWith("\\cmd") || lower.endsWith("\\bin")) return win32.dirname(dir)
+  }
+  return undefined
+}
+
+let cachedMounts: MsysMounts | undefined
+function defaultMounts(): MsysMounts {
+  if (!cachedMounts) {
+    const root = gitForWindowsRoot()
+    cachedMounts = root ? { tmp: tmpdir(), root } : { tmp: tmpdir() }
+  }
+  return cachedMounts
+}
+
+/**
+ * The absolute paths a command word may mean, in the order to try them. On Windows a word that starts
+ * with one "/" is a Git Bash path when the shell is bash, and the current drive's root otherwise; with
+ * "auto" (the default: a plugin cannot see which shell OpenCode runs) both are tried, native first.
+ */
+export function pathsForWord(word: string, cwd: string | undefined, options: NamedFileOptions = {}): string[] {
+  const platform = options.platform ?? process.platform
+  const windows = platform === "win32"
+  const path = windows ? win32 : posix
+  const home = homedir()
+  const expanded = word === "~" || word.startsWith("~/") ? `${home}${word.slice(1)}` : word
+  const native = (() => {
+    if (path.isAbsolute(expanded)) return cwd && path.isAbsolute(cwd) ? path.resolve(cwd, expanded) : path.resolve(expanded)
+    return cwd && path.isAbsolute(cwd) ? path.resolve(cwd, expanded) : undefined
+  })()
+  if (!windows) return native ? [native] : []
+  const shell = options.windowsShell ?? "auto"
+  const msys = shell === "powershell" ? undefined : msysToWindows(expanded, options.msys ?? defaultMounts())
+  const translated = msys ? win32.resolve(msys) : undefined
+  const ordered = shell === "bash" ? [translated, native] : [native, translated]
+  return [...new Set(ordered.filter((item): item is string => !!item))]
+}
 
 /** The existing regular files a command names, resolved against its working folder. */
 export async function findNamedFiles(
   command: string,
   cwd: string | undefined,
-  max: number = DEFAULT_MAX_OFFERED,
+  options: NamedFileOptions | number = {},
 ): Promise<NamedFile[]> {
-  const home = homedir()
+  const opts = typeof options === "number" ? { max: options } : options
+  const max = opts.max ?? DEFAULT_MAX_OFFERED
+  const platform = opts.platform ?? process.platform
   const seen = new Set<string>()
   const found: NamedFile[] = []
   for (const word of pathCandidates(commandWords(command))) {
     if (found.length >= max) break
-    let path = word === "~" || word.startsWith("~/") ? `${home}${word.slice(1)}` : word
-    if (!isAbsolute(path)) {
-      if (!cwd || !isAbsolute(cwd)) continue
-      path = resolve(cwd, path)
-    } else {
-      path = resolve(path)
+    for (const path of pathsForWord(word, cwd, opts)) {
+      if (seen.has(path)) break
+      const info = await stat(path).catch(() => undefined)
+      if (!info?.isFile()) continue
+      seen.add(path)
+      const withheld = mayHoldSecrets(path, info.mode, opts.secretPaths, platform)
+      found.push({ path, bytes: info.size, ...(withheld ? { withheld: "may_hold_secrets" as const } : {}) })
+      break
     }
-    if (seen.has(path)) continue
-    seen.add(path)
-    const info = await stat(path).catch(() => undefined)
-    if (!info?.isFile()) continue
-    found.push({ path, bytes: info.size, ...(mayHoldSecrets(path, info.mode) ? { withheld: "may_hold_secrets" as const } : {}) })
   }
   return found
 }
